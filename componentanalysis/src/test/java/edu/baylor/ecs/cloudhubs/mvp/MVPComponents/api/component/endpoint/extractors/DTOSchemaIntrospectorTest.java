@@ -84,6 +84,7 @@ class DTOSchemaIntrospectorTest {
     @CsvSource({
             "String, email, user@example.com", "String, trainType, DEFAULT",
             "String, status, ACTIVE", "Object, userId, 12345",
+            "String, totalPrice, 10", "String, price, 99.99", "String, enabled, true",
     })
     void stillUsesTheNameForTextAndUntypedFields(String type, String name, String expected) throws Exception {
         assertEquals(expected, example(type, name).textValue());

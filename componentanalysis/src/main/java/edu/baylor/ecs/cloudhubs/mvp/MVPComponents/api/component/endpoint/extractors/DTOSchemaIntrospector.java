@@ -232,9 +232,9 @@ public class DTOSchemaIntrospector {
             }
             if (lowerName.contains("url") || lowerName.contains("link")) return "\"https://example.com\"";
             if (lowerName.contains("path")) return "\"/path/to/resource\"";
-            if (lowerName.contains("count") || lowerName.contains("total") || lowerName.contains("quantity")) return "10";
-            if (lowerName.contains("price") || lowerName.contains("amount") || lowerName.contains("cost")) return "99.99";
-            if (lowerName.contains("enabled") || lowerName.contains("active") || lowerName.contains("verified")) return "true";
+            if (lowerName.contains("count") || lowerName.contains("total") || lowerName.contains("quantity")) return "\"10\"";
+            if (lowerName.contains("price") || lowerName.contains("amount") || lowerName.contains("cost")) return "\"99.99\"";
+            if (lowerName.contains("enabled") || lowerName.contains("active") || lowerName.contains("verified")) return "\"true\"";
             if (lowerName.contains("address")) return "\"123 Main Street\"";
             if (lowerName.contains("city")) return "\"Springfield\"";
             if (lowerName.contains("country")) return "\"USA\"";
