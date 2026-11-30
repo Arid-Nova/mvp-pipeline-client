@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import edu.baylor.ecs.cloudhubs.mvp.MVPComponents.api.component.models.SecurityRule;
+import edu.baylor.ecs.cloudhubs.mvp.MVPComponents.api.component.services.RoleExtractor;
 
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
@@ -262,8 +263,8 @@ public class YamlSecurityConfigParser {
             } else if ("authenticated".equals(authLower)) {
                 authenticated = true;
             } else {
-                // It's a role or authority
-                roles.add(authority);
+                // Roles are stored without the ROLE_ prefix, as in SecurityConfig.java rules
+                roles.add(RoleExtractor.normalizeRole(authority));
             }
         }
 
