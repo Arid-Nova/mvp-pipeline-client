@@ -1074,7 +1074,8 @@ const PipelinePage: React.FC = () => {
             // Execute the specific node logic
             await processNextNodes(upstreamNode?.id || '', payload, updateStatus, {
                 signal: abortControllerRef.current.signal,
-                killSwitch: killSwitchRef
+                killSwitch: killSwitchRef,
+                requestedNodeId: nodeId
             });
         } catch (error: any) {
             if (error.name === 'AbortError') {
@@ -1201,7 +1202,7 @@ const PipelinePage: React.FC = () => {
         sourceId: string, 
         payload: any, 
         updateStatus: Function,
-        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean> }
+        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean>, requestedNodeId?: string }
     ) => {
         const outgoing = connections.filter(c => c.source === sourceId);
         
@@ -1231,6 +1232,14 @@ const PipelinePage: React.FC = () => {
                     if (javascript.waiting) continue;
                     await processNextNodes(targetNode.id, javascript.payload, updateStatus, options);
                     
+                    continue;
+                }
+
+                // These steps use the reviewed selection and can make paid LLM calls, so only their own button
+                // starts them. The JavaScript stages above don't call an LLM, so they still run automatically.
+                if ((targetNode.type === 'PROMPT_GENERATE' || targetNode.type === 'TEST_GENERATE')
+                    && options?.requestedNodeId !== targetNode.id) {
+                    updateStatus(targetNode.id, 'idle', 'Ready. Review the previous card, then start this step.');
                     continue;
                 }
 
@@ -1377,7 +1386,7 @@ const PipelinePage: React.FC = () => {
 
                     updateStatus(targetNode.id, 'completed', 'Components Stored.', { componentPayload: compPayload });
                     
-                    await processNextNodes(targetNode.id, incomingPayload, updateStatus, options);
+                    await processNextNodes(targetNode.id, { ...incomingPayload, componentPayload: compPayload }, updateStatus, options);
                 }
 
                 else if (targetNode.type === 'IR_HOLDER') {
@@ -1460,7 +1469,9 @@ const PipelinePage: React.FC = () => {
                         connections.some(c => c.source === n.id && c.target === targetNode.id)
                     );
 
-                    const endpoints = componentHolderNode?.data.componentPayload?.endpoints;
+                    // Canvas state from this run may not have rendered yet, so use the result passed by the holder.
+                    const componentPayload = payload?.componentPayload ?? componentHolderNode?.data.componentPayload;
+                    const endpoints = componentPayload?.endpoints;
                     
                     if (!endpoints) {
                         throw new Error("No endpoints found. Please connect a COMPONENT HOLDER to this card and ensure it has run.");
@@ -1502,8 +1513,8 @@ const PipelinePage: React.FC = () => {
                     updateStatus(targetNode.id, 'running', statusMsg + '...');
 
                     // Actually retrueving the scnarios from the API
-                    const indexId = componentHolderNode?.data.componentPayload?.id;
-                    const authVecId = componentHolderNode?.data.componentPayload?.authvecid;
+                    const indexId = componentPayload?.id;
+                    const authVecId = componentPayload?.authvecid;
 
                     if (!authVecId) {
                         throw new Error("Authorization scenarios are unavailable: this component analysis has no supported authorization-policy vectors.");
