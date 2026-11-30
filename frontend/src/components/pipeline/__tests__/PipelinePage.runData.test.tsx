@@ -130,6 +130,12 @@ describe('PipelinePage run data', () => {
         expect(calls).toContainEqual(['TEST', '/testsuites/javascript']);
         expect(mockedApi.generatePrompts).not.toHaveBeenCalled();
         expect(mockedApi.generateTestSuites).not.toHaveBeenCalled();
+
+        // These cards save their payload, so a copy of the components on each one could fill sessionStorage.
+        const saved = JSON.parse(sessionStorage.getItem('pipeline_nodes')!);
+        const payloads = saved.filter((node: any) => node.data.javascriptAnalysis).map((node: any) => node.data.payload);
+        expect(payloads.length).toBeGreaterThan(0);
+        payloads.forEach((payload: any) => expect(payload).not.toHaveProperty('componentPayload'));
     });
 
     it('does not send old prompts to the LLM on Regenerate; Execute LLM sends the new ones', async () => {

@@ -1221,7 +1221,11 @@ const PipelinePage: React.FC = () => {
                 const liveInputs = (nodesRef.current || nodes).filter(n =>
                     connections.some(c => c.source === n.id && c.target === targetNode.id));
                 
-                const javascript = await runJavaScriptStage(targetNode.type, payload, {
+                // These stages save the payload on their card and never read componentPayload, so leave it out.
+                const stagePayload = payload && { ...payload };
+                if (stagePayload) delete stagePayload.componentPayload;
+
+                const javascript = await runJavaScriptStage(targetNode.type, stagePayload, {
                     ...targetNode.data,
                     javascriptComparisonInputs: liveInputs.map(n => ({ id: n.id, type: n.type, status: n.status, position: { y: n.y }, data: n.data }))
                 },

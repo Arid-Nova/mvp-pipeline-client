@@ -249,7 +249,9 @@ describe('structural requirements and guidance mirror the existing runtime', () 
     });
 
     it('RUNTIME_INTERACTION_HINTS mirror steps that need user action during a run', () => {
-        expect(Object.keys(RUNTIME_INTERACTION_HINTS).sort()).toEqual(['PROMPT_GENERATE', 'TEST_EXECUTOR']);
+        expect(Object.keys(RUNTIME_INTERACTION_HINTS).sort()).toEqual(['PROMPT_GENERATE', 'TEST_EXECUTOR', 'TEST_GENERATE']);
+        expect(RUNTIME_INTERACTION_HINTS.PROMPT_GENERATE).toContain('"Generate Prompts"');
+        expect(RUNTIME_INTERACTION_HINTS.TEST_GENERATE).toContain('"Execute LLM"');
         expect(pipelinePage).toContain('No scenarios selected. Please check scenarios in the previous card.');
         expect(readSource('../cards/TestExecutorCard.tsx')).toContain('Launch Test Executor');
     });
