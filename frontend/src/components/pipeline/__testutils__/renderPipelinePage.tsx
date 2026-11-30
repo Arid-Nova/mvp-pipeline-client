@@ -70,6 +70,7 @@ jest.mock('../../../services/api', () => ({
     requestPipelineIntents: jest.fn(),
     generateChangeImpactInsights: jest.fn(),
     executeTest: jest.fn(),
+    postJavaScriptStage: jest.fn(),
     recordUserFeedback: jest.fn(),
     startUserSession: jest.fn(),
     checkEndedSessionsExists: jest.fn(),
