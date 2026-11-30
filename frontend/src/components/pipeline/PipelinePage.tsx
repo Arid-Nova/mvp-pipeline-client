@@ -1239,7 +1239,7 @@ const PipelinePage: React.FC = () => {
                     continue;
                 }
 
-                // These steps use the reviewed selection and can make paid LLM calls, so only their own button
+                // These steps use the reviewed selection and can make LLM calls, so only their own button
                 // starts them. The JavaScript stages above don't call an LLM, so they still run automatically.
                 if ((targetNode.type === 'PROMPT_GENERATE' || targetNode.type === 'TEST_GENERATE')
                     && options?.requestedNodeId !== targetNode.id) {
