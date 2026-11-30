@@ -108,6 +108,38 @@ describe('ExecutorPage output', () => {
         expect(page).toContain('...Full output truncated');
     });
 
+    it('hides URL-encoded and slash-escaped copies of a pasted token', async () => {
+        const token = 'Ab3/De5+Gh7/Jk9+Mn1/Pq4=';
+        const page = await run({
+            returncode: 1,
+            stdout: 'GET /a?key=Ab3%2FDe5%2BGh7%2FJk9%2BMn1%2FPq4%3D\n{"key": "Ab3\\/De5+Gh7\\/Jk9+Mn1\\/Pq4="}',
+        }, { tokens: [token, USER] });
+
+        expect(page).toContain('GET /a?key=<ADMIN_TOKEN>');
+        expect(page).toContain('{"key": "<ADMIN_TOKEN>"}');
+    });
+
+    it.each([
+        ['as pasted', 'zqQGRVGu+QvxW/8kLm2Np4Rs6Tu8'],
+        ['pasted with a Bearer prefix', 'Bearer zqQGRVGu+QvxW/8kLm2Np4Rs6Tu8'],
+    ])('hides both ends of a shortened token that is not a JWT (%s)', async (_label, token) => {
+        const page = await run({
+            returncode: 1,
+            stdout: "E   assert 'zqQGRVGu+Qv...Rs6Tu8' == 'other'\nGET /a?key=zqQGRVGu...\nE   ...Full output truncated",
+        }, { tokens: [token, USER] });
+
+        expect(page).toContain("assert '<HIDDEN_TOKEN>...<HIDDEN_TOKEN>' == 'other'");
+        expect(page).toContain('GET /a?key=<HIDDEN_TOKEN>...');
+        expect(page).toContain('...Full output truncated');
+    });
+
+    it('stays fast on one very long line', async () => {
+        const output = 'a'.repeat(1_000_000);
+        const page = await run({ returncode: 1, stdout: output });
+
+        expect(page).toContain(output);
+    }, 10000);
+
     it('hides a token that is part of another token, and ignores spaces around a pasted token', async () => {
         const page = await run({ returncode: 1, stdout: 'a=secret b=secret-extra' }, { tokens: ['secret', ' secret-extra '] });
 
