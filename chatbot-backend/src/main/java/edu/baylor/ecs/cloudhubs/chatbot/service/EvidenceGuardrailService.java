@@ -51,10 +51,14 @@ public class EvidenceGuardrailService {
         ensureFlagListExists(safeResponse);
 
         boolean supportedEvidenceIntent = isSupportedEvidenceRequiredIntent(intent) || asksForFactualArchitectureClaim(question);
+        List<String> missingSources = computeMissingSources(intent, safeEvidence, safeMissing);
         if (safeEvidence.isEmpty()) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
-            safeResponse.setAnswer("Insufficient evidence: no result or architecture evidence is available for this question.");
+            safeResponse.setAnswer(missingSources.isEmpty()
+                ? "Insufficient evidence: no result or architecture evidence is available for this question."
+                : "Insufficient evidence: required evidence is missing. Missing sources: "
+                    + String.join(", ", missingSources));
             return safeResponse;
         }
         if (hasMatchingDirectWorkflowEvidence(question, safeEvidence)) {
@@ -64,8 +68,7 @@ public class EvidenceGuardrailService {
             return safeResponse;
         }
 
-        List<String> missingSources = computeMissingSources(intent, safeEvidence, safeMissing);
-        if (safeEvidence.isEmpty() || allSourcesMissingForSupportedIntent(intent, safeEvidence)) {
+        if (allSourcesMissingForSupportedIntent(intent, safeEvidence)) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
             safeResponse.setAnswer("Insufficient evidence: required architecture evidence is missing. Missing sources: "
@@ -231,6 +234,9 @@ public class EvidenceGuardrailService {
     }
 
     private List<EvidenceArtifactType> requiredTypes(QuestionIntent intent) {
+        if (intent == null) {
+            return List.of();
+        }
         return switch (intent) {
             case ARCHITECTURE_TOPOLOGY -> List.of(EvidenceArtifactType.IR, EvidenceArtifactType.ARCHITECTURE, EvidenceArtifactType.GRAPH);
             case DEPENDENCY -> List.of(EvidenceArtifactType.GRAPH, EvidenceArtifactType.DEPENDENCY);
@@ -353,4 +359,3 @@ public class EvidenceGuardrailService {
         }
     }
 }
-
