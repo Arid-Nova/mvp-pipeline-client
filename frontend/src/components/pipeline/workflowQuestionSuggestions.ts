@@ -10,6 +10,7 @@ type BranchContextScope = Pick<ChatbotContext,
 interface CompletedBranch {
     nodes: NodeData[];
     distances: Map<string, number>;
+    rootIds: string[];
 }
 
 export interface GuidedQuestionChoice {
@@ -163,7 +164,7 @@ export function deriveWorkflowQuestionSuggestions(
 
     const estimates = result.estimates
         .filter((estimate) => estimate.status === "scored" && Boolean(QUESTION_DEFINITIONS[estimate.intentId]))
-        .filter((estimate) => isResultReady(estimate.intentId, nodes))
+        .filter((estimate) => isResultReady(estimate.intentId, nodes, connections))
         .sort((left, right) =>
             (right.pignisticProbability?.present ?? 0) - (left.pignisticProbability?.present ?? 0)
             || left.intentId.localeCompare(right.intentId))
@@ -171,28 +172,37 @@ export function deriveWorkflowQuestionSuggestions(
 
     const suggestions: GuidedQuestionSuggestion[] = [];
     for (const estimate of estimates) {
-        const branch = buildCompletedBranch(estimate.intentId, nodes, connections);
-        if (branch.nodes.length === 0) continue;
-
         const definition = QUESTION_DEFINITIONS[estimate.intentId];
-        const branchScope = buildBranchScope(branch);
-        suggestions.push({
-            intentId: estimate.intentId,
-            contextKey: [
-                ...branch.nodes.map((node) => `${node.id}:${objectReferenceToken(node.data)}`),
-                branchScope.systemName ?? "",
-                branchScope.irId ?? "",
-                branchScope.indexId ?? "",
-                branchScope.commitId ?? "",
-            ].join("|"),
-            title: definition.title,
-            clarifier: definition.clarifier,
-            choices: buildFocusChoices(branch.nodes, branchScope),
-            buildQuestion: (choice: GuidedQuestionChoice) =>
-                `${definition.question} Focus on ${choice.focus}.`,
+        const branches = buildCompletedBranches(estimate.intentId, nodes, connections);
+        const labels = branches.map((branch, index) => branchDisplayLabel(buildBranchScope(branch), branch, index));
+        const labelCounts = new Map<string, number>();
+        labels.forEach((label) => labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1));
+
+        branches.forEach((branch, index) => {
+            const branchScope = buildBranchScope(branch);
+            const label = labels[index];
+            const titleSuffix = branches.length <= 1
+                ? ""
+                : ` — ${label}${(labelCounts.get(label) ?? 0) > 1 ? ` · result ${index + 1}` : ""}`;
+            suggestions.push({
+                intentId: estimate.intentId,
+                contextKey: [
+                    ...branch.rootIds,
+                    ...branch.nodes.map((node) => `${node.id}:${objectReferenceToken(node.data)}`),
+                    branchScope.systemName ?? "",
+                    branchScope.irId ?? "",
+                    branchScope.indexId ?? "",
+                    branchScope.commitId ?? "",
+                ].join("|"),
+                title: `${definition.title}${titleSuffix}`,
+                clarifier: definition.clarifier,
+                choices: buildFocusChoices(branch.nodes, branchScope),
+                buildQuestion: (choice: GuidedQuestionChoice) =>
+                    `${definition.question} Focus on ${choice.focus}.`,
+            });
         });
     }
-    return suggestions;
+    return suggestions.slice(0, 3);
 }
 
 /** Stable key for intent inputs; canvas coordinates are excluded and completed branch data identity is included. */
@@ -236,8 +246,9 @@ export function workflowQuestionSuggestionSignature(
     const focusChoiceIds = buildFocusChoices(nodes, {}).map((choice) => choice.id);
     const completedBranchNodeIds = new Set<string>();
     Object.keys(QUESTION_DEFINITIONS).forEach((intentId) => {
-        if (!isResultReady(intentId, nodes)) return;
-        buildCompletedBranch(intentId, nodes, connections).nodes.forEach((node) => completedBranchNodeIds.add(node.id));
+        buildCompletedBranches(intentId, nodes, connections).forEach((branch) => {
+            branch.nodes.forEach((node) => completedBranchNodeIds.add(node.id));
+        });
     });
     const branchDataReferences = nodes
         .filter((node) => completedBranchNodeIds.has(node.id))
@@ -253,29 +264,8 @@ function objectReferenceToken(value: object): number {
     return token;
 }
 
-function isResultReady(intentId: string, nodes: NodeData[]): boolean {
-    if (intentId === "parallel_integrated_assurance") {
-        return ASSURANCE_BRANCHES.filter((type) => nodes.some((node) => isCompletedOutput(node, type))).length >= 2;
-    }
-
-    if (intentId === "verification_scenario_comparison") {
-        return hasCompletedOutput(nodes, "FORMAL_VERIFY", "verificationResult")
-            && hasCompletedOutput(nodes, "SCENARIO_GENERATE", "scenarioPayload")
-            && hasCompletedOutput(nodes, "VERIFICATION_COMPARISON", "comparisonResult");
-    }
-
-    if (intentId === "impact_guided_regression_testing") {
-        return COMPLETED_OUTPUTS[intentId]
-            .filter(({ type }) => type !== "TEST_EXECUTOR")
-            .every(({ type, key }) => hasCompletedOutput(nodes, type, key))
-            && hasExecutedTests(nodes);
-    }
-
-    if (intentId === "test_execution") {
-        return hasExecutedTests(nodes);
-    }
-
-    return (COMPLETED_OUTPUTS[intentId] ?? []).some(({ type, key }) => hasCompletedOutput(nodes, type, key));
+function isResultReady(intentId: string, nodes: NodeData[], connections: Connection[]): boolean {
+    return buildCompletedBranches(intentId, nodes, connections).length > 0;
 }
 
 function toReasonerNode(node: NodeData): { id: string; type: string; data: Record<string, unknown> } {
@@ -342,10 +332,6 @@ function repositorySnapshotReference(value: unknown): string | undefined {
         hash = Math.imul(hash ^ snapshot.charCodeAt(index), 16777619);
     }
     return `snapshot:${(hash >>> 0).toString(16)}`;
-}
-
-function hasCompletedOutput(nodes: NodeData[], type: string, key?: string): boolean {
-    return nodes.some((node) => isCompletedOutput(node, type, key));
 }
 
 function isCompletedOutput(node: NodeData, type: string, key?: string): boolean {
@@ -443,7 +429,14 @@ function completedOutputRoots(intentId: string, nodes: NodeData[]): NodeData[] {
     };
 
     if (intentId === "parallel_integrated_assurance") {
-        ASSURANCE_BRANCHES.forEach((type) => addRoots(type));
+        ASSURANCE_BRANCHES.forEach((type) => {
+            if (type === "FORMAL_VERIFY") addRoots(type, "verificationResult");
+            else if (type === "AEGIS") {
+                addRoots(type, "payload.aegisResult");
+                addRoots(type, "securityReport");
+            } else if (type === "CHANGE_IMPACT") addRoots(type, "changeImpactPayload");
+            else addRoots(type);
+        });
     } else if (intentId === "test_execution") {
         addRoots("TEST_EXECUTOR");
     } else {
@@ -452,8 +445,84 @@ function completedOutputRoots(intentId: string, nodes: NodeData[]): NodeData[] {
     return Array.from(roots.values());
 }
 
-function buildCompletedBranch(intentId: string, nodes: NodeData[], connections: Connection[]): CompletedBranch {
-    const roots = completedOutputRoots(intentId, nodes);
+function buildCompletedBranches(intentId: string, nodes: NodeData[], connections: Connection[]): CompletedBranch[] {
+    const candidateRoots = completedOutputRoots(intentId, nodes);
+    const terminalRoots = candidateRoots.filter((candidate) =>
+        !candidateRoots.some((other) =>
+            other.id !== candidate.id && isReachable(candidate.id, other.id, connections)));
+
+    if (intentId === "parallel_integrated_assurance") {
+        const groupedBranches = new Map<string, CompletedBranch[]>();
+        terminalRoots.forEach((root) => {
+            const branch = buildCompletedBranch([root], nodes, connections);
+            const snapshotKey = branchSnapshotKey(branch);
+            if (!snapshotKey) return;
+            const group = groupedBranches.get(snapshotKey) ?? [];
+            group.push(branch);
+            groupedBranches.set(snapshotKey, group);
+        });
+
+        const completedGroups: CompletedBranch[] = [];
+        groupedBranches.forEach((branches) => {
+            const distinctAnalysisTypes = new Set(branches.flatMap((branch) =>
+                branch.rootIds.map((rootId) => nodes.find((node) => node.id === rootId)?.type ?? "")));
+            distinctAnalysisTypes.delete("");
+            if (distinctAnalysisTypes.size < 2) return;
+            const combined = combineCompletedBranches(branches);
+            if (branchSupportsIntent(intentId, combined)) completedGroups.push(combined);
+        });
+        return completedGroups;
+    }
+
+    return terminalRoots
+        .map((root) => buildCompletedBranch([root], nodes, connections))
+        .filter((branch) => branch.nodes.length > 0 && branchSupportsIntent(intentId, branch));
+}
+
+function branchSupportsIntent(intentId: string, branch: CompletedBranch): boolean {
+    if (intentId === "verification_scenario_comparison") {
+        return hasCompletedOutput(branch.nodes, "FORMAL_VERIFY", "verificationResult")
+            && hasCompletedOutput(branch.nodes, "SCENARIO_GENERATE", "scenarioPayload")
+            && hasCompletedOutput(branch.nodes, "VERIFICATION_COMPARISON", "comparisonResult");
+    }
+
+    if (intentId === "impact_guided_regression_testing") {
+        return hasCompletedOutput(branch.nodes, "CHANGE_IMPACT", "changeImpactPayload")
+            && hasCompletedOutput(branch.nodes, "SCENARIO_GENERATE", "scenarioPayload")
+            && hasExecutedTests(branch.nodes);
+    }
+
+    if (intentId === "test_execution") return hasExecutedTests(branch.nodes);
+    return branch.rootIds.length > 0;
+}
+
+function hasCompletedOutput(nodes: NodeData[], type: string, key?: string): boolean {
+    return nodes.some((node) => isCompletedOutput(node, type, key));
+}
+
+function isReachable(sourceId: string, targetId: string, connections: Connection[]): boolean {
+    const downstreamBySource = new Map<string, string[]>();
+    connections.forEach(({ source, target }) => {
+        const downstream = downstreamBySource.get(source) ?? [];
+        downstream.push(target);
+        downstreamBySource.set(source, downstream);
+    });
+
+    const visited = new Set<string>([sourceId]);
+    const queue = [sourceId];
+    for (let index = 0; index < queue.length; index++) {
+        const current = queue[index];
+        for (const downstream of downstreamBySource.get(current) ?? []) {
+            if (downstream === targetId) return true;
+            if (visited.has(downstream)) continue;
+            visited.add(downstream);
+            queue.push(downstream);
+        }
+    }
+    return false;
+}
+
+function buildCompletedBranch(roots: NodeData[], nodes: NodeData[], connections: Connection[]): CompletedBranch {
     const upstreamByTarget = new Map<string, string[]>();
     connections.forEach(({ source, target }) => {
         const upstream = upstreamByTarget.get(target) ?? [];
@@ -463,7 +532,7 @@ function buildCompletedBranch(intentId: string, nodes: NodeData[], connections: 
 
     const distances = new Map<string, number>();
     const queue: string[] = [];
-    roots.forEach((root) => {
+    roots.slice().sort((left, right) => left.id.localeCompare(right.id)).forEach((root) => {
         if (distances.has(root.id)) return;
         distances.set(root.id, 0);
         queue.push(root.id);
@@ -481,7 +550,66 @@ function buildCompletedBranch(intentId: string, nodes: NodeData[], connections: 
     return {
         nodes: nodes.filter((node) => node.status === "completed" && distances.has(node.id)),
         distances,
+        rootIds: roots.map((root) => root.id).sort(),
     };
+}
+
+function combineCompletedBranches(branches: CompletedBranch[]): CompletedBranch {
+    const distances = new Map<string, number>();
+    const rootIds = new Set<string>();
+    branches.forEach((branch) => {
+        branch.rootIds.forEach((rootId) => rootIds.add(rootId));
+        branch.distances.forEach((distance, nodeId) => {
+            const knownDistance = distances.get(nodeId);
+            if (knownDistance === undefined || distance < knownDistance) distances.set(nodeId, distance);
+        });
+    });
+    const nodesById = new Map<string, NodeData>();
+    branches.forEach((branch) => branch.nodes.forEach((node) => nodesById.set(node.id, node)));
+    return {
+        nodes: Array.from(nodesById.values()),
+        distances,
+        rootIds: Array.from(rootIds).sort(),
+    };
+}
+
+function branchSnapshotKey(branch: CompletedBranch): string | undefined {
+    const irNode = branch.nodes
+        .filter((node) => node.type === "IR_HOLDER")
+        .sort((left, right) =>
+            (branch.distances.get(left.id) ?? Number.MAX_SAFE_INTEGER)
+            - (branch.distances.get(right.id) ?? Number.MAX_SAFE_INTEGER)
+            || left.id.localeCompare(right.id))
+        [0];
+    // The intent model defines parallel branches by a shared IR_HOLDER card. Use the
+    // graph's source-card identity so separate cards never merge just because they
+    // happen to describe the same repository commit or carry the same IR identifier.
+    return irNode ? `ir-card:${irNode.id}` : undefined;
+}
+
+function branchDisplayLabel(scope: BranchContextScope, branch: CompletedBranch, index: number): string {
+    const systemName = scope.systemName?.trim();
+    const identifier = scope.commitId
+        ? `commit ${shortIdentifier(scope.commitId)}`
+        : scope.irId
+            ? `IR ${shortIdentifier(scope.irId)}`
+            : undefined;
+    if (systemName && identifier) return `${systemName} · ${identifier}`;
+    if (systemName) return systemName;
+    if (identifier) return identifier;
+
+    const sourceNode = branch.nodes
+        .filter((node) => node.type === "IR_HOLDER" || node.type === "UPLOAD_IR")
+        .sort((left, right) =>
+            (branch.distances.get(left.id) ?? Number.MAX_SAFE_INTEGER)
+            - (branch.distances.get(right.id) ?? Number.MAX_SAFE_INTEGER)
+            || left.id.localeCompare(right.id))[0];
+    return sourceNode ? `snapshot ${index + 1}` : `result ${index + 1}`;
+}
+
+function shortIdentifier(value: string): string {
+    const normalized = value.trim();
+    return normalized.length > 12 ? `${normalized.slice(0, 8)}…` : normalized;
 }
 
 function buildBranchScope(branch: CompletedBranch): BranchContextScope {

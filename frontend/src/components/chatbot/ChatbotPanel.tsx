@@ -511,7 +511,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
                                     <div className="flex flex-wrap gap-1.5">
                                         {workflowQuestionSuggestions.map((suggestion) => (
                                             <button
-                                                key={suggestion.intentId}
+                                                key={suggestion.contextKey ?? suggestion.intentId}
                                                 type="button"
                                                 data-testid="workflow-question-suggestion"
                                                 onClick={() => setActiveGuidedSuggestion(suggestion)}
