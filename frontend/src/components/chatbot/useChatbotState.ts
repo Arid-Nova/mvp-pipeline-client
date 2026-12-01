@@ -119,7 +119,8 @@ export const buildHistoryMessages = (
         .map((msg) => toHistoryMessage(msg, contextId));
 };
 
-export const useChatbotState = (activeContext?: ChatbotContext) => {
+/** `conversationContextKey` separates guided branches even when their visible context fields match. */
+export const useChatbotState = (activeContext?: ChatbotContext, conversationContextKey?: string) => {
     const [messages, setMessages] = useState<ChatMessageModel[]>([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -134,7 +135,10 @@ export const useChatbotState = (activeContext?: ChatbotContext) => {
     const [localStaleContext, setLocalStaleContext] = useState(false);
 
     const context = useMemo(() => toRequestContext(activeContext), [activeContext]);
-    const contextId = useMemo(() => toContextId(context), [context]);
+    const contextId = useMemo(() => {
+        const baseContextId = toContextId(context);
+        return conversationContextKey ? `${baseContextId}|conversation:${conversationContextKey}` : baseContextId;
+    }, [context, conversationContextKey]);
     const refreshContextId = useMemo(() => toContextId(context, false), [context]);
     const lastContextIdRef = useRef(refreshContextId);
     const lastConversationContextIdRef = useRef(contextId);
@@ -147,6 +151,17 @@ export const useChatbotState = (activeContext?: ChatbotContext) => {
                 contextId,
                 generation: current.generation + 1
             };
+        }
+
+        if (lastConversationContextIdRef.current !== contextId) {
+            // A branch switch invalidates the old Q&A transcript and any answer still in flight.
+            setMessages((previous) => previous.filter((message) => !isConversationalMessage(message)));
+            setError(null);
+            setLastFailedQuestion(null);
+            setLastFailedScope({});
+            setLocalStaleContext(false);
+            setLoading(false);
+            lastConversationContextIdRef.current = contextId;
         }
     }, [contextId]);
 
@@ -181,21 +196,7 @@ export const useChatbotState = (activeContext?: ChatbotContext) => {
 
     // Automatic refresh trigger when the context changes
     useEffect(() => {
-        const conversationContextChanged = lastConversationContextIdRef.current !== contextId;
         const refreshScopeChanged = lastContextIdRef.current !== refreshContextId;
-
-        if (conversationContextChanged) {
-            // A new result/context invalidates Q&A history, but build-mode pipeline cards are
-            // independent UI messages and should remain visible in the transcript.
-            setMessages((previous) => previous.filter((message) => !isConversationalMessage(message)));
-            setError(null);
-            setLastFailedQuestion(null);
-            setLastFailedScope({});
-            setLocalStaleContext(false);
-            // Let the new workflow accept a question while requests for the previous one settle.
-            setLoading(false);
-            lastConversationContextIdRef.current = contextId;
-        }
 
         if (refreshScopeChanged) {
             setRefreshResult(null);
@@ -206,7 +207,7 @@ export const useChatbotState = (activeContext?: ChatbotContext) => {
                 refreshContext();
             }
         }
-    }, [contextId, refreshContextId, refreshContext]);
+    }, [refreshContextId, refreshContext]);
 
     const refreshHealth = useCallback(async () => {
         try {
@@ -331,7 +332,13 @@ export const useChatbotState = (activeContext?: ChatbotContext) => {
     );
 
     const clearConversation = useCallback(() => {
+        const current = conversationRequestContextRef.current;
+        conversationRequestContextRef.current = {
+            contextId: current.contextId,
+            generation: current.generation + 1
+        };
         setMessages([]);
+        setLoading(false);
         setError(null);
         setLastFailedQuestion(null);
         setLastFailedScope({});
