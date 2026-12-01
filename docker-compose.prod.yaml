@@ -1,0 +1,156 @@
+# Production override for the Azure VM deploy. Use with:
+#   docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --build
+#
+# Effects:
+#   - Removes public port bindings from every internal service. The Docker network
+#     still gives containers DNS/port access to each other by service name.
+#   - Adds Caddy on :80/:443 as the only public-facing service. Caddy proxies
+#     /api/<service>/* to the right backend and serves the frontend at /.
+#   - Points the frontend's runtime service URLs (env.sh writes them to
+#     env-config.js) at Caddy's same-origin /api/<service> routes instead of
+#     http://localhost:<port>. No frontend code changes are needed for this.
+#   - Keeps the MongoDB database names the live data is stored under (aegis,
+#     aridnova_system). docker-compose.yaml uses newer names for local stacks;
+#     switching the VM to them needs a data migration first.
+
+services:
+  frontend:
+    ports: !reset []
+    environment:
+      # NODE_ENV stays "development" (from docker-compose.yaml): env.sh writes
+      # env-config.js into the serve build folder only in that mode.
+      REACT_APP_IR_SERVICE_URL: /api/backend
+      REACT_APP_VERIFY_SERVICE_URL: /api/verifier
+      REACT_APP_COMPONENT_SERVICE_URL: /api/components
+      REACT_APP_VECTOR_SERVICE_URL: /api/vector
+      REACT_APP_ANALYSIS_SERVICE_URL: /api/scenario
+      REACT_APP_TEST_SERVICE_URL: /api/test
+      REACT_APP_AEGIS_SERVICE_URL: /api/aegis
+      REACT_APP_REPO_SERVICE_URL: /api/repo
+      REACT_APP_CHATBOT_SERVICE_URL: /api/chatbot
+      REACT_APP_USER_SERVICE_URL: /api/user
+      REACT_APP_EXEC_SERVICE_URL: /api/executor
+      REACT_APP_SLMBACKEND_SERVICE_URL: /api/slm
+
+  backend:
+    ports: !reset []
+    networks:
+      app_network:
+        # This release's verifier calls http://host.docker.internal:8080 and
+        # ignores IR_SERVICE_URL. The alias points that name at the backend.
+        aliases:
+          - host.docker.internal
+    environment:
+      SPRING_DATA_MONGODB_URI: mongodb://${MONGO_ROOT_USERNAME:-root}:${MONGO_ROOT_PASSWORD}@cloudhub_mongo:27017/aegis?authSource=${MONGO_AUTH_SOURCE:-admin}
+
+  chatbot:
+    ports: !reset []
+
+  # The chatbot answers with a local model through Ollama (CHATBOT_PROVIDER=OLLAMA,
+  # llama3.2). development keeps Ollama behind the local-llm profile; production
+  # runs it by default so the chatbot has its model server. No public port.
+  ollama:
+    ports: !reset []
+    profiles: !reset []
+    healthcheck:
+      # The ollama image ships without curl or wget; its own CLI queries the server.
+      test: ["CMD", "ollama", "list"]
+
+  verifier:
+    ports: !reset []
+
+  components:
+    ports: !reset []
+    environment:
+      SPRING_DATA_MONGODB_URI: mongodb://${MONGO_ROOT_USERNAME:-root}:${MONGO_ROOT_PASSWORD}@cloudhub_mongo:27017/aegis?authSource=${MONGO_AUTH_SOURCE:-admin}
+
+  vectorgenerator:
+    ports: !reset []
+    environment:
+      MONGO_DB: aegis
+
+  scenariogenerator:
+    ports: !reset []
+    environment:
+      MONGO_DB: aegis
+
+  testgenerator:
+    ports: !reset []
+
+  testexecutor:
+    ports: !reset []
+
+  aegis_api:
+    ports: !reset []
+    environment:
+      MONGO_DB_NAME: aegis
+
+  aegis_dashboard:
+    ports: !reset []
+    environment:
+      # Tells the Flask app it's served behind Caddy at /aegis-ui so url_for()
+      # generates correctly-prefixed URLs for /static/* and redirects.
+      AEGIS_URL_PREFIX: /aegis-ui
+      MONGO_DB_NAME: aegis
+
+  repohandler:
+    ports: !reset []
+    environment:
+      MONGO_DB: aridnova_system
+
+  usermanager:
+    ports: !reset []
+    environment:
+      MONGO_DB: aridnova_system
+
+  # CI/CD pipeline API (#148). Not started on the VM: exposing it publicly needs
+  # DNS for api.aridnova.net, a Caddy route and an auth review first. To run it:
+  #   docker compose --profile ci-api up -d coordinator
+  coordinator:
+    ports: !reset []
+    profiles:
+      - ci-api
+
+  # Pipeline summaries (#114), reached through Caddy at /api/slm. Ollama does not
+  # run on the VM, so use the Azure gpt-5-mini deployment the other services use.
+  slm-backend:
+    ports: !reset []
+    environment:
+      USE_EXTERNAL_SLM: "true"
+      EXTERNAL_API_KEY: ${OPENAI_API_KEY}
+      EXTERNAL_MODEL_NAME: ${OPENAI_API_MODEL:-gpt-5-mini}
+
+  mariadb:
+    ports: !reset []
+
+  mongodb:
+    ports: !reset []
+
+  aegis_neo4j:
+    ports: !reset []
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: cloudhub_caddy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      # Set DEMO_DOMAIN in .env (e.g. aridnova-demo.eastus.cloudapp.azure.com).
+      # If unset, Caddy serves over HTTP on :80 only (no auto-HTTPS).
+      DEMO_DOMAIN: ${DEMO_DOMAIN:-:80}
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - app_network
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

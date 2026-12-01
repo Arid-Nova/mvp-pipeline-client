@@ -29,16 +29,18 @@ FROM builder AS development
 
 ENV NODE_ENV=development
 
-# Install http-server to serve the static files
-RUN npm install -g http-server
+# Install `serve` to host the build. Its -s flag serves index.html for unknown
+# paths so BrowserRouter deep links like /pipeline survive a hard refresh.
+RUN npm install -g serve
 
 # Expose the port the app will run on
 EXPOSE 3000
 
+# env.sh writes build/env-config.js from the container's REACT_APP_* variables.
 ENTRYPOINT ["./env.sh"]
 
-# Serve the build folder using http-server
-CMD ["http-server", "build", "-p", "3000"]
+# Serve the build folder with SPA fallback
+CMD ["serve", "-s", "build", "-l", "3000"]
 
 # ---------------------------------------
 # Production build stage (for deployment)
