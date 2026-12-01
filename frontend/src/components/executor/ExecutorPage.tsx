@@ -4,6 +4,7 @@ import { ExecutionResult } from './models';
 import Editor from '@monaco-editor/react';
 import { TestTour } from './tour/TestTour';
 import { executeTest } from '../../services/api';
+import { maskTokens } from './maskTokens';
 
 interface TestExecutionReturnTarget {
     nodeId: string;
@@ -211,7 +212,9 @@ const ExecutorPage: React.FC = () => {
                     if (data.returncode !== 0) {
                         allProxiesPassed = false;
                         allTestsPassed = false;
-                        runLogs.push(`[ERROR] Script Execution Failed: ${data.stderr}`);
+                        // pytest reports failed checks on stdout and leaves stderr empty.
+                        const errorOutput = [data.stderr, data.stdout].filter(Boolean).join('\n');
+                        runLogs.push(`[ERROR] Script Execution Failed:\n${errorOutput}`);
                         finalAssertions.push({ description: "Proxy Engine Execution", passed: false, expected: "Exit code 0", actual: `Exit code ${data.returncode}` });
                     } else {
                         finalAssertions.push({ description: "Proxy Engine Execution", passed: true, actual: "Exit code 0" });
@@ -238,7 +241,7 @@ const ExecutorPage: React.FC = () => {
                 ...prev,
                 [activeTest.scenario_id]: {
                     status: (allProxiesPassed && allTestsPassed) ? 'success' : 'error',
-                    logs: runLogs,
+                    logs: runLogs.map(log => maskTokens(log, globalTokens)),
                     assertions: finalAssertions,
                     proxyPassed: allProxiesPassed,
                     testPassed: allTestsPassed
