@@ -75,8 +75,8 @@ public class IrContextProvider implements EvidenceContextProvider {
 
         JsonNode inlinePayload = resolveInlinePayload(context);
         if (inlinePayload != null) {
-            List<EvidenceItem> mapped = IrEvidenceMapper.mapIrToEvidence(
-                inlinePayload, irVersionLabel, IrEvidenceMapper.DEFAULT_MAX_EVIDENCE_ITEMS, includeEndpoints);
+            IrContextIndex index = IrContextIndex.build(inlinePayload, irVersionLabel);
+            List<EvidenceItem> mapped = evidenceFromIndex(index, includeEndpoints);
             if (!mapped.isEmpty()) {
                 result.setEvidenceItems(new ArrayList<>(mapped));
                 return result;
@@ -102,8 +102,8 @@ public class IrContextProvider implements EvidenceContextProvider {
             return result;
         }
 
-        List<EvidenceItem> mapped = IrEvidenceMapper.mapIrToEvidence(
-            irRoot.get(), irVersionLabel, IrEvidenceMapper.DEFAULT_MAX_EVIDENCE_ITEMS, includeEndpoints);
+        IrContextIndex index = IrContextIndex.build(irRoot.get(), irVersionLabel);
+        List<EvidenceItem> mapped = evidenceFromIndex(index, includeEndpoints);
         if (mapped.isEmpty()) {
             result.setMissingEvidence(List.of(new MissingEvidence(
                 EvidenceArtifactType.IR,
@@ -168,5 +168,14 @@ public class IrContextProvider implements EvidenceContextProvider {
 
     private boolean hasValue(String value) {
         return value != null && !value.isBlank();
+    }
+
+    private List<EvidenceItem> evidenceFromIndex(IrContextIndex index, boolean includeEndpoints) {
+        List<EvidenceItem> evidence = new ArrayList<>();
+        evidence.addAll(index.getEntriesByEntityType("MICROSERVICE"));
+        if (includeEndpoints) {
+            evidence.addAll(index.getEntriesByEntityType("ENDPOINT"));
+        }
+        return evidence;
     }
 }
