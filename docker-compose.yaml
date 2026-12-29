@@ -91,9 +91,9 @@ services:
       CORS_ALLOWED_ORIGINS: https://toolkit.aridnova.net,https://aridnova.net,https://www.aridnova.net,http://localhost:3000,http://localhost:8080
     networks:
       - app_network
-    # depends_on:
-    #   ollama:
-    #     condition: service_healthy
+    depends_on:
+      ollama:
+        condition: service_healthy
     restart: always
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8081/health || exit 1"]
@@ -226,7 +226,7 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-1}
-      - OPENAI_API_MODEL=gpt-5-mini
+      - OPENAI_API_MODEL=${OPENAI_API_MODEL:-gpt-5-mini}
     networks:
       - app_network
     restart: always
@@ -318,7 +318,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY}
       OPENAI_ENDPOINT: ${OPENAI_BASE_URL}
       OPENAI_CHAT_URL: ${OPENAI_CHAT_URL}
-      LLM_MODEL: gpt-5-mini
+      LLM_MODEL: ${OPENAI_API_MODEL:-gpt-5-mini}
       MONGO_URI: ${MONGO_URI}
       MONGO_DB_NAME: aridnova-aegis
       MONGO_COLLECTION_NAME: opinionVectors
@@ -382,7 +382,7 @@ services:
       # GPT-5 models only accept the default temperature (1).
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-1}
       - MAX_TOKENS=10000
-      - OPENAI_API_MODEL=gpt-5-mini
+      - OPENAI_API_MODEL=${OPENAI_API_MODEL:-gpt-5-mini}
       - MONGO_URI=mongodb://cloudhub_mongo:27017
       - MONGO_DB=repo-management
       - MONGO_USER=${MONGO_ROOT_USERNAME:-root}
@@ -494,9 +494,9 @@ services:
     networks:
       - app_network
     restart: always
-    # depends_on:
-    #   ollama:
-    #     condition: service_healthy
+    depends_on:
+      ollama:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8071/health"]
       interval: 15s      
