@@ -123,7 +123,12 @@ public class ContextBudgeter {
         }
         EvidenceArtifactType type = item.getArtifactType();
         return switch (intent) {
-            case ARCHITECTURE_TOPOLOGY, DEPENDENCY -> switch (type) {
+            case DEPENDENCY -> switch (type) {
+                case GRAPH, DEPENDENCY -> 10;
+                case IR -> 5;
+                default -> 1;
+            };
+            case ARCHITECTURE_TOPOLOGY -> switch (type) {
                 case IR -> 10;
                 case GRAPH -> 9;
                 case DEPENDENCY -> 8;
@@ -216,10 +221,8 @@ public class ContextBudgeter {
     private int estimateChars(EvidenceItem item) {
         // Estimate the prompt representation, not the source object. The prompt renderer emits
         // these fields and a fixed record wrapper; it does not serialize structuredPayload.
-        return 192
+        return 138
             + promptValueLength(item.getArtifactTypeValue())
-            + promptValueLength(item.getArtifactId())
-            + promptValueLength(item.getArtifactVersion())
             + promptValueLength(item.getLocationHint())
             + promptValueLength(item.getEntityName())
             + promptValueLength(item.getServiceName())

@@ -8,6 +8,7 @@ import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceCitationMapper;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
 import edu.baylor.ecs.cloudhubs.chatbot.model.MissingEvidence;
 import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.QuestionIntent;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.WorkflowQuestion;
 import edu.baylor.ecs.cloudhubs.chatbot.util.StringUtils;
 
 import org.springframework.stereotype.Service;
@@ -26,16 +27,6 @@ import java.util.regex.Pattern;
 public class EvidenceGuardrailService {
 
     private static final Pattern CITATION_PATTERN = Pattern.compile("\\[(E[^\\]]+)\\]");
-    private static final Pattern FORMAL_VERIFICATION_PATTERN = Pattern.compile("\\bformal\\s+verification\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern VERIFICATION_RESULT_PATTERN = Pattern.compile(
-        "\\b(?:result|results|finding|findings|find|finds|found|outcome|outcomes|verdict|verdicts)\\b",
-        Pattern.CASE_INSENSITIVE
-    );
-    private static final Pattern COMPARISON_QUESTION_PATTERN = Pattern.compile(
-        "\\b(?:compare|comparison|compared|difference|differences|different|contrast|between|versus|vs\\.?|drift|changed|change)\\b",
-        Pattern.CASE_INSENSITIVE
-    );
-
     public ChatbotResponse enforcePreGeneration(
         String question,
         QuestionIntent intent,
@@ -55,6 +46,11 @@ public class EvidenceGuardrailService {
         if (safeEvidence.isEmpty()) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
+            if (intent == QuestionIntent.WORKFLOW_RESULT) {
+                safeResponse.setAnswer("Insufficient evidence: no matching completed card result for "
+                    + String.join(" or ", WorkflowQuestion.sources(question)) + " in the current scope.");
+                return safeResponse;
+            }
             safeResponse.setAnswer(missingSources.isEmpty()
                 ? "Insufficient evidence: no result or architecture evidence is available for this question."
                 : "Insufficient evidence: required evidence is missing. Missing sources: "
@@ -62,6 +58,9 @@ public class EvidenceGuardrailService {
             return safeResponse;
         }
         if (hasMatchingDirectWorkflowEvidence(question, safeEvidence)) {
+            if (safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)) {
+                addFlagIfMissing(safeResponse, ChatbotFlag.PARTIAL);
+            }
             return safeResponse;
         }
         if (!supportedEvidenceIntent) {
@@ -133,7 +132,11 @@ public class EvidenceGuardrailService {
             safeResponse.setConfidence(ChatbotConfidence.LOW);
         }
 
-        if (strictEvidenceOnly && hasWeakOnlyEvidence(question, safeEvidence)) {
+        if (strictEvidenceOnly && safeResponse.getCitations().isEmpty() && !invalidCitationFound) {
+            addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
+            safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
+            safeResponse.setAnswer("Insufficient citation support for a grounded answer.");
+        } else if (strictEvidenceOnly && hasWeakOnlyEvidence(question, safeEvidence)) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
             safeResponse.setAnswer("Insufficient evidence: strict evidence-only mode requires stronger direct support.");
@@ -198,6 +201,8 @@ public class EvidenceGuardrailService {
             }
         }
         for (MissingEvidence m : retrievalMissing) {
+            if (m != null && m.getArtifactType() == EvidenceArtifactType.GRAPH
+                && intent != QuestionIntent.DEPENDENCY && intent != QuestionIntent.ARCHITECTURE_TOPOLOGY) continue;
             if (m != null && m.getArtifactType() != null) {
                 missing.add(normalizeSourceLabel(m.getArtifactType()));
             }
@@ -240,7 +245,7 @@ public class EvidenceGuardrailService {
         return switch (intent) {
             case ARCHITECTURE_TOPOLOGY -> List.of(EvidenceArtifactType.IR, EvidenceArtifactType.ARCHITECTURE, EvidenceArtifactType.GRAPH);
             case DEPENDENCY -> List.of(EvidenceArtifactType.GRAPH, EvidenceArtifactType.DEPENDENCY);
-            case ENDPOINT_LOOKUP -> List.of(EvidenceArtifactType.IR, EvidenceArtifactType.ENDPOINT);
+            case ENDPOINT_LOOKUP -> List.of(EvidenceArtifactType.ENDPOINT);
             default -> List.of();
         };
     }
@@ -305,28 +310,9 @@ public class EvidenceGuardrailService {
     }
 
     private boolean hasMatchingDirectWorkflowEvidence(String question, List<EvidenceItem> evidenceItems) {
-        if (!asksForFormalVerificationResult(question) || evidenceItems == null || evidenceItems.isEmpty()) {
-            return false;
-        }
-        for (EvidenceItem item : evidenceItems) {
-            if (item != null
-                && item.getArtifactType() == EvidenceArtifactType.CONTEXT_METADATA
-                && "WORKFLOW_CARD".equals(item.getEntityType())
-                && "completed-card:FORMAL_VERIFY".equals(item.getLocationHint())
-                && WorkflowResultEvidenceContextProvider.DIRECT_FORMAL_VERIFICATION_SOURCE.equals(item.getConfidenceSource())
-                && item.getArtifactId() != null
-                && item.getArtifactId().matches("workflow:FORMAL_VERIFY:[A-Za-z0-9:_-]{1,128}")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean asksForFormalVerificationResult(String question) {
-        return question != null
-            && FORMAL_VERIFICATION_PATTERN.matcher(question).find()
-            && VERIFICATION_RESULT_PATTERN.matcher(question).find()
-            && !COMPARISON_QUESTION_PATTERN.matcher(question).find();
+        List<String> types = WorkflowQuestion.sources(question);
+        return !types.isEmpty() && evidenceItems != null
+            && evidenceItems.stream().anyMatch(item -> WorkflowQuestion.matches(item, types));
     }
 
     private boolean allowsRecommendation(QuestionIntent intent) {

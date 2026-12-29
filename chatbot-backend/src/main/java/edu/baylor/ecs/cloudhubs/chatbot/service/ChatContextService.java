@@ -11,6 +11,7 @@ import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceRetrievalResult;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceScope;
 import edu.baylor.ecs.cloudhubs.chatbot.model.MissingEvidence;
 
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.WorkflowQuestion;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -61,7 +62,7 @@ public class ChatContextService {
         EvidenceQueryContext queryContext = toQueryContext(request);
         if (!queryContext.isExpandedScopeAllowed()
             && !hasAnyContextIdentifier(queryContext.getScope())
-            && !hasWorkflowEvidence(request.getContext())) {
+            && !hasInlineContext(request.getContext())) {
             EvidenceRetrievalResult blocked = new EvidenceRetrievalResult();
             blocked.setMissingEvidence(List.of(new MissingEvidence(
                 EvidenceArtifactType.CONTEXT_METADATA,
@@ -74,7 +75,9 @@ public class ChatContextService {
         List<EvidenceItem> evidence = new ArrayList<>();
         List<MissingEvidence> missing = new ArrayList<>();
 
+        boolean cardQuestion = !WorkflowQuestion.sources(request.getQuestion()).isEmpty();
         for (EvidenceContextProvider provider : providerRegistry.getProviders()) {
+            if (cardQuestion && (provider instanceof GraphContextProvider || provider instanceof ContextMetadataEvidenceContextProvider)) continue;
             if (!provider.supports(queryContext, queryContext.getQuestion())) {
                 continue;
             }
@@ -90,6 +93,8 @@ public class ChatContextService {
                 }
                 evidence.addAll(providerResult.getEvidenceItems());
                 missing.addAll(providerResult.getMissingEvidence());
+            } catch (IrCacheMissException miss) {
+                throw miss;
             } catch (RuntimeException ex) {
                 missing.add(new MissingEvidence(
                     EvidenceArtifactType.UNKNOWN,
@@ -140,12 +145,12 @@ public class ChatContextService {
         ChatbotContextRefreshResponse response = new ChatbotContextRefreshResponse();
         response.setRefreshedAt(Instant.now());
         response.setRefreshVersion(buildRefreshVersion(context));
-        response.setMessage("Validated provider-backed request-scoped evidence context (no persisted retrieval index).");
+        response.setMessage("Validated the active evidence sources.");
 
         EvidenceQueryContext queryContext = toQueryContext(request);
         if (!queryContext.isExpandedScopeAllowed()
             && !hasAnyContextIdentifier(queryContext.getScope())
-            && !hasWorkflowEvidence(context)) {
+            && !hasInlineContext(context)) {
             response.setSuccess(false);
             response.setStaleContext(true);
             response.setMessage("No active context identifiers or workflow-card results were supplied.");
@@ -165,6 +170,8 @@ public class ChatContextService {
                 } else {
                     unavailableProviders.add(provider.providerId() + ": returned no result");
                 }
+            } catch (IrCacheMissException miss) {
+                throw miss;
             } catch (RuntimeException ex) {
                 unavailableProviders.add(provider.providerId() + ": " + ex.getMessage());
             }
@@ -173,6 +180,10 @@ public class ChatContextService {
         Map<String, Long> counts = evidence.stream()
             .filter(item -> item != null && item.getArtifactType() != null)
             .collect(Collectors.groupingBy(item -> item.getArtifactType().name(), LinkedHashMap::new, Collectors.counting()));
+        if (context != null && context.getIssuedIrCacheToken() != null) {
+            response.setIrCacheToken(context.getIssuedIrCacheToken());
+            response.setMessage("Indexed the current IR snapshot for reuse.");
+        }
         response.setRefreshedArtifactCountsByType(counts);
         response.setUnavailableProviders(unavailableProviders);
         response.setSuccess(unavailableProviders.isEmpty());
@@ -207,10 +218,11 @@ public class ChatContextService {
             || hasValue(scope.getSessionId()));
     }
 
-    private boolean hasWorkflowEvidence(ChatbotContext context) {
-        return context != null
-            && context.getWorkflowEvidence() != null
-            && !context.getWorkflowEvidence().isEmpty();
+    private boolean hasInlineContext(ChatbotContext context) {
+        return context != null && (hasValue(context.getIrCacheToken())
+            || (context.getIrPayload() != null && (context.getIrPayload().isObject()
+                || (context.getIrPayload().isArray() && context.getIrPayload().size() > 0)))
+            || (context.getWorkflowEvidence() != null && !context.getWorkflowEvidence().isEmpty()));
     }
 
     private boolean hasValue(String value) {

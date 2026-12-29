@@ -30,6 +30,18 @@ public class ConfidenceService {
         List<String> matchedEntities,
         List<MissingEvidence> missingEvidence
     ) {
+        return assess(intent, evidenceItems, citations, flags, matchedEntities, missingEvidence, false);
+    }
+
+    public ConfidenceAssessment assess(
+        QuestionIntent intent,
+        List<EvidenceItem> evidenceItems,
+        List<CitationItem> citations,
+        List<ChatbotFlag> flags,
+        List<String> matchedEntities,
+        List<MissingEvidence> missingEvidence,
+        boolean directLookup
+    ) {
         List<EvidenceItem> safeEvidence = evidenceItems == null ? List.of() : evidenceItems;
         List<CitationItem> safeCitations = citations == null ? List.of() : citations;
         EnumSet<ChatbotFlag> flagSet = (flags == null || flags.isEmpty())
@@ -63,13 +75,17 @@ public class ConfidenceService {
         if (truncated) reasons.add("truncated_context");
         if (insufficient) reasons.add("missing_required_evidence");
         if (providerUnavailable) reasons.add("provider_unavailable");
+        if (stale) reasons.add("stale_context");
+        if (citationValidationFailed) reasons.add("citation_validation_failed");
+        if (safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)) reasons.add("selected_excerpts");
 
         ConfidenceAssessment assessment = new ConfidenceAssessment();
         assessment.setReasons(new ArrayList<>(reasons));
 
         if (insufficient || safeEvidence.isEmpty()) {
             assessment.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
-            assessment.setRationale("Required architecture evidence is missing for this query scope.");
+            assessment.setRationale(citationValidationFailed ? "The answer lacked a verifiable evidence citation."
+                : "Required evidence is missing for this question in the active scope.");
             return assessment;
         }
 
@@ -79,7 +95,22 @@ public class ConfidenceService {
             return assessment;
         }
 
-        if (exactMatch && hasIr && hasGraph && !safeCitations.isEmpty()) {
+        // An exact IR lookup requires a citation to the matching record. A graph is unnecessary.
+        Set<String> citedIds = new HashSet<>();
+        for (CitationItem c : safeCitations) if (c != null) citedIds.add(c.getArtifactId());
+        List<EvidenceItem> cited = safeEvidence.stream().filter(e -> citedIds.contains(e.getArtifactId())).toList();
+        boolean exactDirect = cited.stream().anyMatch(e -> "ir-context-direct".equals(e.getConfidenceSource())
+            && ((intent == QuestionIntent.ENDPOINT_LOOKUP && e.getArtifactType() == EvidenceArtifactType.ENDPOINT)
+                || (intent == QuestionIntent.SERVICE_LOOKUP && e.getArtifactType() == EvidenceArtifactType.IR))
+            && !safeMatched.isEmpty() && safeMatched.stream().allMatch(entity -> matches(e, entity)));
+        if (directLookup && !partial && exactDirect && cited.size() == 1 && safeEvidence.size() == 1) {
+            reasons.add("direct_ir_lookup");
+            assessment.setReasons(new ArrayList<>(reasons));
+            assessment.setConfidence(ChatbotConfidence.HIGH);
+            assessment.setRationale("The citation directly identifies the requested service or route in the active IR.");
+            return assessment;
+        }
+        if (!partial && hasIr && hasGraph && hasExactMatch(safeMatched, cited)) {
             assessment.setConfidence(ChatbotConfidence.HIGH);
             assessment.setRationale("Exact entity match is supported by IR and graph evidence with citations.");
             return assessment;
@@ -87,13 +118,22 @@ public class ConfidenceService {
 
         if (!safeEvidence.isEmpty()) {
             assessment.setConfidence(ChatbotConfidence.MEDIUM);
-            assessment.setRationale("Relevant evidence exists but support is partial or not fully cross-validated.");
+            assessment.setRationale(safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)
+                ? "The answer uses selected excerpts. The full result may contain additional findings."
+                : "Relevant evidence exists but support is partial or not fully cross-validated.");
             return assessment;
         }
 
         assessment.setConfidence(ChatbotConfidence.LOW);
         assessment.setRationale("Only weak evidence signals were available.");
         return assessment;
+    }
+
+    private boolean matches(EvidenceItem item, String entity) {
+        return entity != null && !entity.isBlank() && (entity.equalsIgnoreCase(item.getServiceName())
+            || entity.equalsIgnoreCase(item.getEntityName()) || entity.equalsIgnoreCase(item.getEndpointPath())
+            || (item.getHttpMethod() != null && item.getEndpointPath() != null
+                && entity.equalsIgnoreCase(item.getHttpMethod() + " " + item.getEndpointPath())));
     }
 
     private boolean hasExactMatch(List<String> matchedEntities, List<EvidenceItem> evidenceItems) {

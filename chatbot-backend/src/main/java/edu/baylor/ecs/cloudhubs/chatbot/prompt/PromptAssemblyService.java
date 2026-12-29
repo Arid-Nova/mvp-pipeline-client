@@ -28,11 +28,11 @@ public class PromptAssemblyService {
 
     private static final String DEVELOPER_INSTRUCTIONS = String.join("\n",
         "Output format requirements:",
-        "1) Start with 'Answer:' and provide a concise direct answer.",
+        "1) Start with 'Answer:' and give a concise answer. Aim for 120 words or fewer unless detail is requested.",
         "2) Then add 'Qualification:' and state certainty/limits.",
         "3) Every material claim must include at least one citation marker like [E1].",
         "4) If mentioning transitive dependencies, state they are inferred from explicit links and cite both.",
-        "5) If evidence is missing, stale, or truncated, explain limits and avoid speculation.",
+        "5) If evidence is missing, stale, truncated or excerpted, explain limits. Never treat an excerpt as exhaustive.",
         "6) Do not quote or reconstruct source files beyond evidence snippets in AridNovaEvidenceRecords."
     );
 
@@ -122,8 +122,6 @@ public class PromptAssemblyService {
             builder.append("- EvidenceRecord {")
                 .append(" id=").append(valueOrNA(item.getEvidenceId()))
                 .append("; artifactType=").append(valueOrNA(item.getArtifactType()))
-                .append("; artifactId=").append(valueOrNA(item.getArtifactId()))
-                .append("; artifactVersion=").append(valueOrNA(item.getArtifactVersion()))
                 .append("; locationHint=").append(valueOrNA(item.getLocationHint()))
                 .append("; entity=").append(valueOrNA(item.getEntityName()))
                 .append("; service=").append(valueOrNA(item.getServiceName()))

@@ -33,6 +33,10 @@ public class EvidenceItem {
     private Double supportStrength;
     @JsonAlias("content")
     private String contentText;
+    @JsonIgnore
+    private boolean partialProjection;
+    @JsonIgnore
+    private Integer endpointCount;
     private JsonNode structuredPayload;
 
     @JsonFormat(shape = JsonFormat.Shape.STRING)

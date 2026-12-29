@@ -3,31 +3,24 @@ package edu.baylor.ecs.cloudhubs.chatbot.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import edu.baylor.ecs.cloudhubs.chatbot.model.ChatbotContext;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceArtifactType;
-import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceQueryContext;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceRetrievalResult;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceScope;
 import edu.baylor.ecs.cloudhubs.chatbot.model.MissingEvidence;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.HybridRetriever;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.WorkflowQuestion;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
- * Resolves IR evidence for the active context in two ways, tried in order:
- *
- * <ol>
- *   <li>Inline: the frontend already sent the raw IR JSON it has in memory
- *       ({@code ChatbotContext.irPayload}) — mapped directly via {@link IrEvidenceMapper}
- *       with no network call at all. This is what makes IRs that were never persisted to
- *       {@code backend} (e.g. a locally uploaded IR file) chatbot-answerable.</li>
- *   <li>Fallback: call {@code backend}'s existing IR REST API through {@link BackendIrGateway}
- *       (server-to-server HTTP; no compile-time dependency on {@code backend}) by {@code irId}
- *       or {@code systemName}, for contexts that don't carry an inline payload.</li>
- * </ol>
+ * Inline IRs can be registered once and referenced by a scoped token on later questions.
+ * Requests with neither a token nor a usable inline IR keep the original HTTP lookup.
+ * HTTP responses are never shared or cached under a caller-supplied system name.
  */
 @Component
 public class IrContextProvider implements EvidenceContextProvider {
@@ -36,9 +29,22 @@ public class IrContextProvider implements EvidenceContextProvider {
     private static final String[] ENDPOINT_METHOD_TOKENS = {"get ", "post ", "put ", "patch ", "delete "};
 
     private final BackendIrGateway backendIrGateway;
+    private final HybridRetriever retriever;
+    private final IrIndexCache cache;
+
+    @Autowired
+    public IrContextProvider(BackendIrGateway backendIrGateway, HybridRetriever retriever) {
+        this(backendIrGateway, retriever, new IrIndexCache());
+    }
 
     public IrContextProvider(BackendIrGateway backendIrGateway) {
+        this(backendIrGateway, new HybridRetriever());
+    }
+
+    IrContextProvider(BackendIrGateway backendIrGateway, HybridRetriever retriever, IrIndexCache cache) {
         this.backendIrGateway = backendIrGateway;
+        this.retriever = retriever;
+        this.cache = cache;
     }
 
     @Override
@@ -51,7 +57,8 @@ public class IrContextProvider implements EvidenceContextProvider {
         if (context == null) {
             return false;
         }
-        if (resolveInlinePayload(context) != null) {
+        ChatbotContext chat = context.getChatbotContext();
+        if (chat != null && (chat.getIrPayload() != null || chat.getIrCacheToken() != null)) {
             return true;
         }
         EvidenceScope scope = context.getScope();
@@ -71,26 +78,36 @@ public class IrContextProvider implements EvidenceContextProvider {
         String systemName = scope == null ? null : scope.getSystemName();
         String irVersionLabel = hasValue(irId) ? irId : systemName;
 
-        boolean includeEndpoints = needsEndpointDetail(scope, question);
-
-        JsonNode inlinePayload = resolveInlinePayload(context);
-        if (inlinePayload != null) {
-            List<EvidenceItem> mapped = IrEvidenceMapper.mapIrToEvidence(
-                inlinePayload, irVersionLabel, IrEvidenceMapper.DEFAULT_MAX_EVIDENCE_ITEMS, includeEndpoints);
-            if (!mapped.isEmpty()) {
-                result.setEvidenceItems(new ArrayList<>(mapped));
-                return result;
+        ChatbotContext chat = context == null ? null : context.getChatbotContext();
+        if (chat != null) {
+            chat.setIssuedIrCacheToken(null);
+            chat.setIrCacheHit(false);
+            if (chat.getIrCacheToken() != null) {
+                if (chat.getIrPayload() != null) throw new IrCacheMissException();
+                IrEvidenceIndex index = cache.resolve(chat.getIrCacheToken(), scope);
+                chat.setIrCacheHit(true);
+                return lookup(index, context, question);
+            }
+            JsonNode payload = chat.getIrPayload();
+            if (payload != null && !payload.isNull()) {
+                JsonNode inlinePayload = selectSnapshot(payload, scope);
+                if (inlinePayload == null) return mismatchedSnapshot(context);
+                IrEvidenceIndex index = new IrEvidenceIndex(inlinePayload, irVersionLabel);
+                if (!index.isEmpty()) {
+                    chat.setIssuedIrCacheToken(cache.register(scope, index));
+                    return lookup(index, context, question);
+                }
             }
         }
 
+        if (!WorkflowQuestion.sources(question).isEmpty()) return result;
+
+        // An explicit version is authoritative. Never relabel a newer system IR with a stale id.
         Optional<JsonNode> irRoot = Optional.empty();
         if (hasValue(irId)) {
             irRoot = backendIrGateway.fetchIrById(irId);
-            irVersionLabel = irId;
-        }
-        if (irRoot.isEmpty() && hasValue(systemName)) {
+        } else if (hasValue(systemName)) {
             irRoot = backendIrGateway.fetchLatestIrForSystem(systemName);
-            irVersionLabel = hasValue(irId) ? irId : systemName;
         }
 
         if (irRoot.isEmpty()) {
@@ -102,9 +119,10 @@ public class IrContextProvider implements EvidenceContextProvider {
             return result;
         }
 
-        List<EvidenceItem> mapped = IrEvidenceMapper.mapIrToEvidence(
-            irRoot.get(), irVersionLabel, IrEvidenceMapper.DEFAULT_MAX_EVIDENCE_ITEMS, includeEndpoints);
-        if (mapped.isEmpty()) {
+        JsonNode snapshot = selectSnapshot(irRoot.get(), scope);
+        if (snapshot == null) return mismatchedSnapshot(context);
+        IrEvidenceIndex index = new IrEvidenceIndex(snapshot, irVersionLabel);
+        if (index.isEmpty()) {
             result.setMissingEvidence(List.of(new MissingEvidence(
                 EvidenceArtifactType.IR,
                 "Backend returned an IR document with no recognizable microservice/controller/endpoint structure.",
@@ -113,7 +131,20 @@ public class IrContextProvider implements EvidenceContextProvider {
             return result;
         }
 
-        result.setEvidenceItems(new ArrayList<>(mapped));
+        return lookup(index, context, question);
+    }
+
+    private EvidenceRetrievalResult lookup(IrEvidenceIndex index, EvidenceQueryContext context, String question) {
+        EvidenceRetrievalResult result = new EvidenceRetrievalResult();
+        // Card questions still register or validate the IR, but do not render unrelated IR rows.
+        if (!WorkflowQuestion.sources(question).isEmpty()) return result;
+        List<String> entities = retriever.extractQueryEntities(question, context);
+        boolean endpoints = needsEndpointDetail(context.getScope(), question)
+            || entities.stream().anyMatch(entity -> entity.startsWith("/"));
+        String selected = context.getScope() == null ? null : context.getScope().getServiceName();
+        result.setEvidenceItems(index.lookup(question, entities, selected, endpoints,
+            HybridRetriever.isMicroserviceCountQuestion(question), HybridRetriever.isDependencyQuestion(question),
+            IrEvidenceMapper.DEFAULT_MAX_EVIDENCE_ITEMS));
         return result;
     }
 
@@ -141,10 +172,38 @@ public class IrContextProvider implements EvidenceContextProvider {
         return PATH_TOKEN_PATTERN.matcher(question).find();
     }
 
-    private JsonNode resolveInlinePayload(EvidenceQueryContext context) {
-        ChatbotContext chatbotContext = context == null ? null : context.getChatbotContext();
-        JsonNode payload = chatbotContext == null ? null : chatbotContext.getIrPayload();
-        return payload != null && payload.isObject() ? payload : null;
+    /** A local upload may be a single object or an array exported by the IR API. */
+    private JsonNode selectSnapshot(JsonNode payload, EvidenceScope scope) {
+        if (payload.isObject()) return matchesSnapshot(payload, scope, false) ? payload : null;
+        if (!payload.isArray()) return null;
+        JsonNode found = null;
+        for (JsonNode candidate : payload) {
+            if (!candidate.isObject() || !matchesSnapshot(candidate, scope, payload.size() > 1)) continue;
+            if (found != null) return null; // Never guess between multiple revisions.
+            found = candidate;
+        }
+        return found;
+    }
+
+    private boolean matchesSnapshot(JsonNode candidate, EvidenceScope scope, boolean requireMatch) {
+        String id = candidate.path("id").asText(null);
+        String commit = candidate.path("commitID").asText(candidate.path("commitId").asText(null));
+        String expectedId = scope == null ? null : scope.getIrId();
+        String expectedCommit = scope == null ? null : scope.getCommitId();
+        boolean compareId = hasValue(expectedId) && hasValue(id);
+        boolean compareCommit = hasValue(expectedCommit) && hasValue(commit);
+        if (compareId && !expectedId.equals(id)) return false;
+        if (compareCommit && !expectedCommit.equals(commit)) return false;
+        if (requireMatch && hasValue(expectedId)) return compareId;
+        return !requireMatch || compareCommit;
+    }
+
+    private EvidenceRetrievalResult mismatchedSnapshot(EvidenceQueryContext context) {
+        EvidenceRetrievalResult result = new EvidenceRetrievalResult();
+        result.setMissingEvidence(List.of(new MissingEvidence(EvidenceArtifactType.IR,
+            "The supplied IR does not identify a unique snapshot matching the active version.",
+            resolveSelector(context))));
+        return result;
     }
 
     private String resolveSelector(EvidenceQueryContext context) {
