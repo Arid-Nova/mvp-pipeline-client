@@ -1,5 +1,5 @@
 from groq import AsyncGroq
-from .base import LLMProvider
+from .base import SYSTEM_PROMPT, LLMProvider
 from .errors import TestGenerationError
 import os
 
@@ -17,7 +17,7 @@ class LlamaProvider(LLMProvider):
                 messages=[
                     {
                         "role": "system", 
-                        "content": "You are an expert Java Test Generation Assistant. Output ONLY valid Java code. Do not include markdown blocks like ```java."
+                        "content": SYSTEM_PROMPT
                     },
                     {
                         "role": "user", 
