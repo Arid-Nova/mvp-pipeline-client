@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getChatbotHealth, refreshChatbotContext, sendChatbotQuery } from "../../services/api";
 import { ChatbotContext, ChatbotContextRefreshResponse, ChatbotHealthResponse, ChatbotResponse } from "../../services/types";
+import { createIrTransport, irRevision } from "./IrTransport";
+import { selectWorkflowEvidence, workflowEvidenceVersion } from "../pipeline/workflowEvidence";
 import type { PipelineSuggestionSetState } from "./PipelineSuggestionList";
 
 export type ChatMessageKind = "answer" | "pipeline_suggestions" | "pipeline_status";
@@ -33,7 +35,7 @@ const toRequestContext = (context?: ChatbotContext): ChatbotContext | undefined 
         return undefined;
     }
 
-    const hasValue = Object.values(context).some((value) => Boolean(value && `${value}`.trim()));
+    const hasValue = Object.values(context).some(value => Array.isArray(value) ? value.length > 0 : typeof value === "string" ? Boolean(value.trim()) : Boolean(value));
     return hasValue ? context : undefined;
 };
 
@@ -42,13 +44,7 @@ const toContextId = (context?: ChatbotContext, includeWorkflowEvidence = true): 
         return "no-context";
     }
 
-    const evidenceFingerprint = includeWorkflowEvidence ? (context.workflowEvidence ?? []).reduce((hash, item) => {
-        const value = `${item.cardId}|${item.cardType}|${item.summary}`;
-        for (let index = 0; index < value.length; index++) {
-            hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
-        }
-        return hash >>> 0;
-    }, 2166136261).toString(16) : "";
+    const evidenceFingerprint = includeWorkflowEvidence ? workflowEvidenceVersion(context.workflowEvidence) : "";
 
     const identifiers = [
         context.systemName,
@@ -60,7 +56,7 @@ const toContextId = (context?: ChatbotContext, includeWorkflowEvidence = true): 
         context.selectedEndpoint
     ].map((v) => (v || "").trim());
 
-    return [...identifiers, ...(includeWorkflowEvidence ? [evidenceFingerprint] : [])].join("|");
+    return JSON.stringify([...identifiers, irRevision(context.irPayload), evidenceFingerprint]);
 };
 
 const summarizeAnswer = (response?: ChatbotResponse): string => {
@@ -116,7 +112,8 @@ export const buildHistoryMessages = (
     return messages
         .filter(isConversationalMessage)
         .slice(-historyMaxMessages)
-        .map((msg) => toHistoryMessage(msg, contextId));
+        .map((msg) => toHistoryMessage(msg, contextId))
+        .map(msg => ({ ...msg, content: msg.content.slice(0, 2000) }));
 };
 
 /** `conversationContextKey` separates guided branches even when their visible context fields match. */
@@ -134,6 +131,8 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
     const [refreshError, setRefreshError] = useState<string | null>(null);
     const [localStaleContext, setLocalStaleContext] = useState(false);
 
+    const transport = useMemo(createIrTransport, []);
+    const syncGeneration = useRef(0);
     const context = useMemo(() => toRequestContext(activeContext), [activeContext]);
     const contextId = useMemo(() => {
         const baseContextId = toContextId(context);
@@ -172,6 +171,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
 
     // Refresh the chatbot context and update the state
     const refreshContext = useCallback(async () => {
+        const generation = ++syncGeneration.current;
         if (!context) {
             setRefreshResult(null);
             setRefreshError("No active context selected. Choose a system/IR/session before refresh.");
@@ -182,23 +182,27 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         try {
             setRefreshLoading(true);
             setRefreshError(null);
-            const result = await refreshChatbotContext({ context });
+            const result = await transport.send(context, wire => refreshChatbotContext({ context: wire }), true);
+            if (generation !== syncGeneration.current) return;
             setRefreshResult(result);
             setLocalStaleContext(Boolean(result.staleContext));
         } catch (requestError: any) {
+            if (generation !== syncGeneration.current) return;
             setRefreshResult(null);
             setRefreshError(requestError?.message || "Failed to refresh context.");
             setLocalStaleContext(true);
         } finally {
-            setRefreshLoading(false);
+            if (generation === syncGeneration.current) setRefreshLoading(false);
         }
-    }, [context]);
+    }, [context, transport]);
 
     // Automatic refresh trigger when the context changes
     useEffect(() => {
         const refreshScopeChanged = lastContextIdRef.current !== refreshContextId;
 
         if (refreshScopeChanged) {
+            ++syncGeneration.current;
+            setRefreshLoading(false);
             setRefreshResult(null);
             setRefreshError(null);
             lastContextIdRef.current = refreshContextId;
@@ -243,11 +247,15 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         setMessages((prev) => trimMessages([...prev, { role: "user", content: question }]));
 
         try {
-            const response = await sendChatbotQuery({
+            const projected = queryContext?.workflowEvidence?.length
+                ? { ...queryContext, workflowEvidence: selectWorkflowEvidence(
+                    queryContext.workflowEvidence, question, queryContext.selectedService) }
+                : queryContext;
+            const response = await transport.send(projected, wire => sendChatbotQuery({
                 question,
-                context: queryContext,
+                context: wire,
                 messages: historyMessages
-            });
+            }));
 
             if (!isRequestContextCurrent()) {
                 return;
@@ -298,7 +306,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         } finally {
             setLoading((previous) => isRequestContextCurrent() ? false : previous);
         }
-    }, [context, health?.model, health?.provider, historyMessages, loading]);
+    }, [context, health?.model, health?.provider, historyMessages, loading, transport]);
 
     const retryLastFailed = useCallback(async () => {
         if (!lastFailedQuestion || loading) {

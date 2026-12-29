@@ -2,6 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { ChatbotContext } from "../../services/types";
 import { ApplyResult } from "../pipeline/planning/pipelineApplier";
 import { ValidatedSuggestion } from "../pipeline/planning/pipelineValidator";
+import { irRevision } from "./IrTransport";
+import { workflowEvidenceVersion } from "../pipeline/workflowEvidence";
 import { useChatbotState } from "./useChatbotState";
 import ChatComposer from "./ChatComposer";
 import ChatMessage from "./ChatMessage";
@@ -70,9 +72,7 @@ const guidedBranchContextKey = (scope?: Partial<ChatbotContext>): string => {
         scope?.selectedService,
         scope?.selectedEndpoint,
     ];
-    (scope?.workflowEvidence ?? []).forEach((item) => {
-        values.push(item.cardId, item.cardType, item.serviceName, item.summary);
-    });
+    values.push(String(irRevision(scope?.irPayload)), workflowEvidenceVersion(scope?.workflowEvidence));
     values.forEach((value) => {
         if (!value) return;
         for (let index = 0; index < value.length; index++) {
@@ -124,7 +124,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
         () => [
             `active:${guidedBranchContextKey(activeContext)}`,
             ...workflowQuestionSuggestions.map((suggestion) => {
-                const branchKey = suggestion.contextKey || guidedBranchContextKey(suggestion.choices[0]?.scope);
+                const branchKey = [suggestion.contextKey, guidedBranchContextKey(suggestion.choices[0]?.scope)].join("|");
                 return `${suggestion.intentId}:${branchKey}:${suggestion.choices.map((choice) => choice.id).join(",")}`;
             }),
         ].join("|"),
@@ -138,7 +138,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
         sendQuestion, retryLastFailed, clearConversation, refreshHealth, refreshContext, canRetry,
         appendPipelineMessage, updatePipelineSuggestions
     } = useChatbotState(
-        contextEntries.length > 0 || Boolean(conversationContext?.workflowEvidence?.length)
+        contextEntries.length > 0 || Boolean(conversationContext?.workflowEvidence?.length || conversationContext?.irPayload)
             ? conversationContext
             : undefined,
         pinnedConversation?.branchKey
