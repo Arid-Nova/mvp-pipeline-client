@@ -208,8 +208,10 @@ public class DTOSchemaIntrospector {
      * Generates a simple value based on type and field name.
      */
     private String generateSimpleValue(String type, String fieldName) {
-        // Use field name heuristics first
-        if (fieldName != null) {
+        // Names only hint at what text to use. Any other type needs a value of that type:
+        // an int seatType must be a number, not "DEFAULT".
+        boolean nameCanHint = "String".equals(type) || "Object".equals(type);
+        if (nameCanHint && fieldName != null) {
             String lowerName = fieldName.toLowerCase();
 
             if (lowerName.contains("id")) return "\"12345\"";
@@ -230,9 +232,9 @@ public class DTOSchemaIntrospector {
             }
             if (lowerName.contains("url") || lowerName.contains("link")) return "\"https://example.com\"";
             if (lowerName.contains("path")) return "\"/path/to/resource\"";
-            if (lowerName.contains("count") || lowerName.contains("total") || lowerName.contains("quantity")) return "10";
-            if (lowerName.contains("price") || lowerName.contains("amount") || lowerName.contains("cost")) return "99.99";
-            if (lowerName.contains("enabled") || lowerName.contains("active") || lowerName.contains("verified")) return "true";
+            if (lowerName.contains("count") || lowerName.contains("total") || lowerName.contains("quantity")) return "\"10\"";
+            if (lowerName.contains("price") || lowerName.contains("amount") || lowerName.contains("cost")) return "\"99.99\"";
+            if (lowerName.contains("enabled") || lowerName.contains("active") || lowerName.contains("verified")) return "\"true\"";
             if (lowerName.contains("address")) return "\"123 Main Street\"";
             if (lowerName.contains("city")) return "\"Springfield\"";
             if (lowerName.contains("country")) return "\"USA\"";
@@ -251,6 +253,7 @@ public class DTOSchemaIntrospector {
             case "int":
                 return "123";
             case "long":
+            case "biginteger":
                 return "12345";
             case "double":
             case "float":
