@@ -80,20 +80,22 @@ public class ChatContextService {
         List<MissingEvidence> missing = new ArrayList<>();
 
         boolean cardQuestion = !WorkflowQuestion.sources(request.getQuestion()).isEmpty();
-        boolean overview = IrOverview.requested(request.getQuestion(), request.getContext());
+        boolean irOnly = IrOverview.requested(request.getQuestion(), request.getContext())
+            || IrAntiPatterns.requested(request.getQuestion());
         boolean inventory = IrServiceInventory.request(request.getQuestion(), request.getMessages()) != IrServiceInventory.Request.NONE;
         for (EvidenceContextProvider provider : providerRegistry.getProviders()) {
             if (inventory && (provider instanceof GraphContextProvider
                 || provider instanceof ContextMetadataEvidenceContextProvider
                 || provider instanceof WorkflowResultEvidenceContextProvider)) continue;
-            if (overview && !(provider instanceof IrContextProvider)) continue;
+            if (irOnly && !(provider instanceof IrContextProvider)) continue;
             if (cardQuestion && (provider instanceof GraphContextProvider || provider instanceof ContextMetadataEvidenceContextProvider)) continue;
             if (!provider.supports(queryContext, queryContext.getQuestion())) {
                 continue;
             }
             try {
                 EvidenceRetrievalResult providerResult = provider.collectEvidence(queryContext, queryContext.getQuestion());
-                if (providerResult instanceof IrOverview || providerResult instanceof IrServiceInventory) return providerResult;
+                if (providerResult instanceof IrOverview || providerResult instanceof IrServiceInventory
+                    || providerResult instanceof IrAntiPatterns) return providerResult;
                 if (providerResult == null) {
                     missing.add(new MissingEvidence(
                         EvidenceArtifactType.UNKNOWN,

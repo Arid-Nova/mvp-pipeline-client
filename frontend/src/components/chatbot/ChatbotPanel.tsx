@@ -113,13 +113,6 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
             : undefined;
         return getContextEntries(effectiveContext);
     }, [activeContext, guidedScope, pinnedConversation]);
-    const conversationContext = useMemo(() => {
-        const pinnedScope = pinnedConversation?.scope;
-        const hasPinnedScope = Boolean(pinnedScope && Object.values(pinnedScope).some((value) => Boolean(value)));
-        return activeContext !== undefined || hasPinnedScope
-            ? { ...(activeContext ?? {}), ...(pinnedScope ?? {}) }
-            : undefined;
-    }, [activeContext, pinnedConversation]);
     const guidedSuggestionKey = useMemo(
         () => [
             `active:${guidedBranchContextKey(activeContext)}`,
@@ -137,12 +130,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
         refreshLoading, refreshResult, refreshError, localStaleContext,
         sendQuestion, retryLastFailed, clearConversation, refreshHealth, refreshContext, canRetry,
         appendPipelineMessage, updatePipelineSuggestions
-    } = useChatbotState(
-        contextEntries.length > 0 || Boolean(conversationContext?.workflowEvidence?.length || conversationContext?.irPayload)
-            ? conversationContext
-            : undefined,
-        pinnedConversation?.branchKey
-    );
+    } = useChatbotState(activeContext, pinnedConversation?.branchKey, pinnedConversation?.scope);
 
     // Build mode: planning needs only the goal and the capability catalog, not an analysis context.
     const planner = usePipelinePlanner();
@@ -194,7 +182,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
     useEffect(() => { refreshHealth(); }, [refreshHealth]);
     useEffect(() => { if (isOpen) refreshHealth(); }, [isOpen, refreshHealth]);
 
-    const onSubmit = async () => {
+    const onSubmit = () => {
         const text = input.trim();
         if (isBuildMode) {
             if (!text || planner.isPlanning || planningUnavailable) return;
@@ -202,7 +190,8 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
             return;
         }
         if (!text || loading) return;
-        await sendQuestion(text, guidedScope);
+        // Clear this draft on dispatch. A late response must never clear a newer draft.
+        void sendQuestion(text, guidedScope);
         setInput("");
         setHasGuidedDraft(false);
         setGuidedScope({});

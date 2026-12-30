@@ -82,8 +82,12 @@ public class ConfidenceService {
         boolean inventory = directLookup && !safeEvidence.isEmpty()
             && safeEvidence.stream().allMatch(e -> e.getArtifactType() == EvidenceArtifactType.IR
                 && "ir-service-inventory".equals(e.getConfidenceSource()));
+        boolean antiPatterns = directLookup && safeEvidence.size() == 1 && hasIr
+            && "ir-anti-patterns".equals(safeEvidence.getFirst().getConfidenceSource());
         boolean incomplete = safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection);
-        if (inventory) {
+        if (antiPatterns) {
+            reasons.add(insufficient ? "missing_anti_pattern_findings" : "recorded_anti_pattern_findings");
+        } else if (inventory) {
             reasons.add(incomplete || partial ? "incomplete_service_inventory" : "complete_service_inventory");
         } else if (overview) {
             reasons.add(incomplete ? "incomplete_ir_inventory" : "full_ir_inventory");
@@ -96,6 +100,7 @@ public class ConfidenceService {
         if (insufficient || safeEvidence.isEmpty()) {
             assessment.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
             assessment.setRationale(citationValidationFailed ? "The answer lacked a verifiable evidence citation."
+                : antiPatterns ? "The selected services have no verifiable anti-pattern findings in this snapshot."
                 : "Required evidence is missing for this question in the active scope.");
             return assessment;
         }
@@ -114,6 +119,14 @@ public class ConfidenceService {
             if (c != null && !StringUtils.isBlank(c.getArtifactId())) citedIds.add(c.getArtifactId());
         }
         List<EvidenceItem> cited = safeEvidence.stream().filter(e -> citedIds.contains(e.getArtifactId())).toList();
+        if (antiPatterns) {
+            boolean verified = !cited.isEmpty() && !partial && !incomplete;
+            assessment.setConfidence(verified ? ChatbotConfidence.HIGH : ChatbotConfidence.LOW);
+            assessment.setRationale(verified
+                ? "The counts and service names come directly from recorded flags. Each flag still needs review."
+                : "Some service entries or anti-pattern annotations could not be verified.");
+            return assessment;
+        }
         if (inventory) {
             boolean supported = cited.size() == safeEvidence.size();
             if (!supported) {

@@ -97,7 +97,7 @@ public class IrContextProvider implements EvidenceContextProvider {
                     chat.setIssuedIrCacheToken(cache.register(scope, index));
                     return lookup(index, context, question);
                 }
-                if (IrOverview.requested(question, chat)
+                if (IrOverview.requested(question, chat) || IrAntiPatterns.requested(question)
                         || IrServiceInventory.request(question, context.getConversationHistory()) != IrServiceInventory.Request.NONE) {
                     result.setMissingEvidence(List.of(new MissingEvidence(EvidenceArtifactType.IR,
                         "No named components were found in the supplied snapshot.", resolveSelector(context))));
@@ -141,6 +141,7 @@ public class IrContextProvider implements EvidenceContextProvider {
     }
 
     private EvidenceRetrievalResult lookup(IrEvidenceIndex index, EvidenceQueryContext context, String question) {
+        if (IrAntiPatterns.requested(question)) return index.antiPatterns(context, question);
         var inventory = IrServiceInventory.request(question, context.getConversationHistory());
         if (inventory != IrServiceInventory.Request.NONE) return index.inventory(inventory);
         if (IrOverview.requested(question, context.getChatbotContext())) return index.overview();

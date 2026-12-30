@@ -24,7 +24,7 @@ final class IrEvidenceIndex {
 
     record Endpoint(String service, String method, String path, String controller,
                     String methodName, String sourcePath) {}
-    record Service(String name, String path, int controllers, List<Endpoint> endpoints) {}
+    record Service(String name, String path, int controllers, List<Endpoint> endpoints, IrAntiPatterns.Markers markers) {}
 
     private final String version;
     private final String system;
@@ -93,10 +93,10 @@ final class IrEvidenceIndex {
                     }
                 }
                 Service service = new Service(name, text(node, "path"),
-                    controllers.isArray() ? controllers.size() : 0, List.copyOf(endpoints));
+                    controllers.isArray() ? controllers.size() : 0, List.copyOf(endpoints), IrAntiPatterns.Markers.read(node));
                 all.add(service);
                 names.computeIfAbsent(key(name), ignored -> new ArrayList<>()).add(service);
-                weight += 640L + 3L * textBytes(name) + textBytes(service.path());
+                weight += 640L + 3L * textBytes(name) + textBytes(service.path()) + service.markers().estimatedBytes();
             }
         }
         this.services = List.copyOf(all);
@@ -124,6 +124,38 @@ final class IrEvidenceIndex {
 
     IrServiceInventory inventory(IrServiceInventory.Request request) {
         return new IrServiceInventory(this, request, inventoryNames, entryCount, version, commit, timestamp);
+    }
+
+    IrAntiPatterns antiPatterns(EvidenceQueryContext context, String question) {
+        // Resolve a list reference from the last exchange, never the first names in its short preview.
+        Set<String> requested = mentionedServices(question);
+        boolean whole = question.matches("(?is).*\\b(?:all (?:the )?(?:micro)?services|(?:this|the) (?:system|ir|snapshot)|system-wide)\\b.*");
+        if (requested.isEmpty() && !whole && context.getConversationHistory() != null
+            && question.matches("(?is).*\\b(?:them|their|they|those|these|it|its|that service|this service)\\b.*")) {
+            for (var message : context.getConversationHistory().reversed()) {
+                if (message == null || message.getContent() == null) continue;
+                String content = message.getContent();
+                if ("assistant".equalsIgnoreCase(message.getRole()) && content.contains(":service-names")) {
+                    whole = true;
+                    break;
+                }
+                if (!"user".equalsIgnoreCase(message.getRole())) continue;
+                String previous = content.split("\nACTIVE_CONTEXT_ID:", 2)[0].replaceFirst("^PREV_USER_QUESTION:\\s*", "");
+                whole = IrServiceInventory.request(previous, List.of()) != IrServiceInventory.Request.NONE;
+                if (!whole) requested = mentionedServices(previous);
+                break;
+            }
+        }
+        String selected = context.getScope() == null ? null : context.getScope().getServiceName();
+        if (requested.isEmpty() && !whole && selected != null && !selected.isBlank()) requested.add(selected);
+        boolean all = requested.isEmpty();
+        List<Service> scope = new ArrayList<>();
+        for (String name : all ? inventoryNames : requested) {
+            var matches = byName.get(key(name));
+            if (matches != null && matches.size() == 1) scope.add(matches.getFirst());
+        }
+        return new IrAntiPatterns(question, scope, scope.size() != (all ? entryCount : requested.size()),
+            version, commit, timestamp);
     }
 
     // Resolve against this IR only. No mutable focus or chat history is stored on the index.

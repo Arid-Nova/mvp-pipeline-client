@@ -15,6 +15,8 @@ export type ChatMessageModel = {
     response?: ChatbotResponse;
     /** Only the two optional focus fields. Never hold raw IR or cache handles on messages. */
     focus?: QuestionFocus;
+    /** Local history boundary for Q&A. Never part of the question or answer sent to the model. */
+    historyScope?: string;
     /** Absent for ordinary Q&A turns. Pipeline messages are UI-only (Issue #60, P60-M1-008). */
     kind?: ChatMessageKind;
     pipeline?: PipelineSuggestionSetState;
@@ -120,8 +122,12 @@ export const buildHistoryMessages = (
         .map(msg => ({ ...msg, content: msg.content.slice(0, 2000) }));
 };
 
-/** `conversationContextKey` separates guided branches even when their visible context fields match. */
-export const useChatbotState = (activeContext?: ChatbotContext, conversationContextKey?: string) => {
+/** The active canvas owns the transcript. A guided branch only scopes requests and follow-ups. */
+export const useChatbotState = (
+    activeContext?: ChatbotContext,
+    conversationContextKey?: string,
+    pinnedScope?: Partial<ChatbotContext>
+) => {
     const [messages, setMessages] = useState<ChatMessageModel[]>([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -137,36 +143,32 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
 
     const transport = useMemo(createIrTransport, []);
     const syncGeneration = useRef(0);
-    const context = useMemo(() => toRequestContext(activeContext), [activeContext]);
+    const transcriptId = useMemo(() => toContextId(toRequestContext(activeContext)), [activeContext]);
+    const context = useMemo(() => toRequestContext(
+        pinnedScope ? { ...activeContext, ...pinnedScope } : activeContext
+    ), [activeContext, pinnedScope]);
     const contextId = useMemo(() => {
         const baseContextId = toContextId(context);
         return conversationContextKey ? `${baseContextId}|conversation:${conversationContextKey}` : baseContextId;
     }, [context, conversationContextKey]);
     const refreshContextId = useMemo(() => toContextId(context, false), [context]);
     const lastContextIdRef = useRef(refreshContextId);
-    const lastConversationContextIdRef = useRef(contextId);
-    const conversationRequestContextRef = useRef({ contextId, generation: 0 });
+    const conversationRequestContextRef = useRef({ contextId, transcriptId });
 
     useLayoutEffect(() => {
         const current = conversationRequestContextRef.current;
-        if (current.contextId !== contextId) {
-            conversationRequestContextRef.current = {
-                contextId,
-                generation: current.generation + 1
-            };
-        }
-
-        if (lastConversationContextIdRef.current !== contextId) {
-            // A branch switch invalidates the old Q&A transcript and any answer still in flight.
+        if (current.contextId === contextId && current.transcriptId === transcriptId) return;
+        // Replacing this object invalidates outstanding requests, even on a round trip to the same branch.
+        conversationRequestContextRef.current = { contextId, transcriptId };
+        if (current.transcriptId !== transcriptId) {
             setMessages((previous) => previous.filter((message) => !isConversationalMessage(message)));
-            setError(null);
-            setLastFailedQuestion(null);
-            setLastFailedScope({});
-            setLocalStaleContext(false);
-            setLoading(false);
-            lastConversationContextIdRef.current = contextId;
         }
-    }, [contextId]);
+        setError(null);
+        setLastFailedQuestion(null);
+        setLastFailedScope({});
+        setLocalStaleContext(false);
+        setLoading(false);
+    }, [contextId, transcriptId]);
 
     // Refresh the chatbot context and update the state
     const refreshContext = useCallback(async () => {
@@ -238,7 +240,8 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         const requestContext = conversationRequestContextRef.current;
         const isRequestContextCurrent = () => conversationRequestContextRef.current === requestContext;
         const base = toRequestContext({ ...(context ?? {}), ...scopeOverride });
-        const turns = messages.filter(isConversationalMessage);
+        const historyScope = requestContext.contextId;
+        const turns = messages.filter(message => isConversationalMessage(message) && message.historyScope === historyScope);
         const previous = turns[turns.length - 1]?.focus;
         const initial = { selectedService: base?.selectedService, selectedEndpoint: base?.selectedEndpoint };
         const guided = Object.keys(scopeOverride).length > 0;
@@ -253,7 +256,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         setLastFailedQuestion(null);
         setLastFailedScope({});
 
-        setMessages((prev) => trimMessages([...prev, { role: "user", content: question, focus }]));
+        setMessages((prev) => trimMessages([...prev, { role: "user", content: question, focus, historyScope }]));
 
         try {
             const overview = isGuidedOverview(question, queryContext);
@@ -281,6 +284,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
                     {
                         role: "assistant",
                         focus,
+                        historyScope,
                         content: response.answer,
                         response: { ...response, roundTripMs }
                     }
@@ -302,6 +306,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
                     {
                         role: "assistant",
                         focus,
+                        historyScope,
                         content: `Unable to answer right now: ${message}`,
                         response: {
                             answer: `Unable to answer right now: ${message}`,
@@ -355,11 +360,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
     );
 
     const clearConversation = useCallback(() => {
-        const current = conversationRequestContextRef.current;
-        conversationRequestContextRef.current = {
-            contextId: current.contextId,
-            generation: current.generation + 1
-        };
+        conversationRequestContextRef.current = { ...conversationRequestContextRef.current };
         setMessages([]);
         setLoading(false);
         setError(null);

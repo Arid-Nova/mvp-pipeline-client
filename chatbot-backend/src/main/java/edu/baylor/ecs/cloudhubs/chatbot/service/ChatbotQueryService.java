@@ -29,6 +29,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -91,7 +92,9 @@ public class ChatbotQueryService {
         long collected = System.nanoTime();
         IrOverview overview = seed instanceof IrOverview summary ? summary : null;
         IrServiceInventory inventory = seed instanceof IrServiceInventory snapshot ? snapshot : null;
-        HybridRetrievalResult retrieval = overview == null && inventory == null
+        IrAntiPatterns findings = seed instanceof IrAntiPatterns patterns ? patterns : null;
+        boolean indexedAnswer = overview != null || inventory != null || findings != null;
+        HybridRetrievalResult retrieval = !indexedAnswer
             ? hybridRetriever.retrieve(request.getQuestion(), queryContext,
                 seed.getEvidenceItems(), seed.getMissingEvidence())
             : new HybridRetrievalResult(QuestionIntent.ARCHITECTURE_TOPOLOGY, RetrievalStrategy.STRUCTURED, List.of(),
@@ -103,7 +106,7 @@ public class ChatbotQueryService {
         boolean owner = ROUTE_OWNER.matcher(request.getQuestion().trim()).matches() && ranked.size() == 1
             && ranked.get(0).getArtifactType() == EvidenceArtifactType.ENDPOINT
             && "ir-context-direct".equals(ranked.get(0).getConfidenceSource()) && hasValue(ranked.get(0).getServiceName());
-        boolean direct = overview != null || inventory != null || !services.isEmpty() || owner;
+        boolean direct = indexedAnswer || !services.isEmpty() || owner;
         int itemLimit = chatbotConfig.getContextBudgetMaxEvidenceItems();
         int charLimit = chatbotConfig.getContextBudgetMaxEvidenceChars();
         ContextBudgetResult budget = direct
@@ -116,11 +119,17 @@ public class ChatbotQueryService {
         long inferenceMs = 0;
         long promptMs = 0;
         List<EvidenceItem> evidence = budget.getRetainedEvidence();
-        if (inventory != null) {
-            response.setAnswer(inventory.answer());
-            if (!inventory.complete()) addFlagIfMissing(response, ChatbotFlag.PARTIAL);
-            // The citation covers the single name column used to build this deterministic answer.
-            // Never parse indexed names as model-produced citation markers.
+        if (inventory != null || findings != null) {
+            if (findings != null) {
+                response.setAnswer(findings.answer());
+                if (!findings.hasFindings()) addFlagIfMissing(response, ChatbotFlag.INSUFFICIENT_EVIDENCE);
+                if (findings.partial()) addFlagIfMissing(response, ChatbotFlag.PARTIAL);
+            } else {
+                response.setAnswer(inventory.answer());
+                if (!inventory.complete()) addFlagIfMissing(response, ChatbotFlag.PARTIAL);
+            }
+            // Each of these lookups builds one aggregate source. Never parse indexed names
+            // as model-produced citation markers.
             response.setCitations(EvidenceCitationMapper.toCitations(evidence));
             response.getCitations().get(0).setEvidenceLabel("E1");
         } else if (overview != null) {
@@ -162,7 +171,7 @@ public class ChatbotQueryService {
                     long startedLlm = System.nanoTime();
                     generated = localLlmClient.generate(fit.assembled().toChatbotPrompt(chatbotConfig.getContextTokens()), chatbotConfig);
                     inferenceMs = elapsedMs(startedLlm, System.nanoTime());
-                    response.setAnswer(generated.getText());
+                    response.setAnswer(withoutHistoryFields(generated.getText()));
                     if (hasValue(generated.getModel())) response.setModel(generated.getModel());
                     if (hasValue(generated.getProvider())) response.setProvider(generated.getProvider());
                     response = evidenceGuardrailService.enforcePostGeneration(request.getQuestion(), retrieval.getIntent(),
@@ -171,7 +180,7 @@ public class ChatbotQueryService {
             }
         }
         if (fit == null || fit.fits()) applyEvidenceDerivedConfidence(response, retrieval, evidence,
-            owner || overview != null || inventory != null);
+            owner || indexedAnswer);
         if (inventory != null && inventory.rechecked()) {
             List<String> reasons = new ArrayList<>(response.getConfidenceReasons());
             reasons.add("inventory_rechecked");
@@ -183,10 +192,11 @@ public class ChatbotQueryService {
             requestId, retrieval, budget, response.getCitations().size(), fit));
         trace.put("qaRevision", ChatbotHealthResponse.QA_REVISION);
         trace.put("answerMode", inventory != null ? (inventory.countOnly() ? "SERVICE_COUNT" : "SERVICE_LIST")
-            : overview != null ? "IR_OVERVIEW" : owner ? "ROUTE_OWNER"
+            : findings != null ? "IR_ANTI_PATTERNS" : overview != null ? "IR_OVERVIEW" : owner ? "ROUTE_OWNER"
             : !services.isEmpty() ? "SERVICE_COUNT" : generated != null ? "GENERATED" : "ABSTAINED");
         if (overview != null) trace.put("overview", overview.coverage());
         if (inventory != null) trace.put("inventory", inventory.coverage());
+        if (findings != null) trace.put("antiPatterns", findings.coverage());
         trace.put("irCacheHit", context != null && context.isIrCacheHit());
         trace.put("modelInvoked", generated != null);
         trace.put("evidenceInPrompt", generated == null ? 0 : evidence.size());
@@ -279,8 +289,31 @@ public class ChatbotQueryService {
         return promptItems;
     }
 
+    // The browser's history fields are for entity resolution only. Keep the actual conversation
+    // in the prompt and discard any echoed metadata before validating the model's citations.
+    private static final Pattern HISTORY_PREFIX = Pattern.compile("(?i)^\\s*PREV_(?:USER_QUESTION|ANSWER_SUMMARY)\\s*:\\s*");
+    private static final Pattern HISTORY_FIELD = Pattern.compile(
+        "(?i)[*`_]{0,2}(?:PREV_USER_QUESTION|PREV_ANSWER_SUMMARY|CITED_ENTITIES|ACTIVE_CONTEXT_ID)");
+
+    private static String withoutHistoryFields(String text) {
+        if (text == null) return "";
+        var field = HISTORY_FIELD.matcher(text);
+        return field.find() ? text.substring(0, field.start()).stripTrailing() : text;
+    }
+
+    private static List<ChatbotMessage> modelHistory(List<ChatbotMessage> messages) {
+        if (messages == null) return List.of();
+        List<ChatbotMessage> clean = new ArrayList<>();
+        for (ChatbotMessage message : messages) {
+            if (message == null || message.getContent() == null) continue;
+            String content = withoutHistoryFields(HISTORY_PREFIX.matcher(message.getContent()).replaceFirst(""));
+            if (!content.isBlank()) clean.add(new ChatbotMessage(message.getRole(), content));
+        }
+        return clean;
+    }
+
     private PromptFitResult fitPrompt(ChatbotQueryRequest request, List<EvidenceItem> candidates, boolean coverageLost) {
-        List<ChatbotMessage> history = request.getMessages() == null ? List.of() : request.getMessages();
+        List<ChatbotMessage> history = modelHistory(request.getMessages());
         int originalHistory = history.size();
         int capacity = promptTokenBudgeter.availableInputTokens(chatbotConfig);
         List<PromptEvidenceItem> records = toPromptEvidence(candidates);
