@@ -196,7 +196,7 @@ export function deriveWorkflowQuestionSuggestions(
                 ].join("|"),
                 title: `${definition.title}${titleSuffix}`,
                 clarifier: definition.clarifier,
-                choices: buildFocusChoices(branch.nodes, branchScope),
+                choices: buildFocusChoices(branch.nodes, branchScope, estimate.intentId === "architecture_reconstruction"),
                 buildQuestion: (choice: GuidedQuestionChoice) =>
                     `${definition.question} Focus on ${choice.focus}.`,
             });
@@ -686,13 +686,19 @@ function irSourcePriority(type: string): number {
     return 2;
 }
 
-function buildFocusChoices(nodes: NodeData[], branchScope: BranchContextScope): GuidedQuestionChoice[] {
+function buildFocusChoices(nodes: NodeData[], branchScope: BranchContextScope, architecture = false): GuidedQuestionChoice[] {
     const choices: GuidedQuestionChoice[] = [{
         id: "workflow-overview",
         label: "Overall result",
         focus: "the overall workflow result",
         scope: branchScope,
     }];
+    if (architecture) choices.push({
+        id: "quick-overview",
+        label: "Quick snapshot",
+        focus: "the overall system structure",
+        scope: branchScope,
+    });
 
     const serviceNames = extractServiceNames(nodes).slice(0, 4);
     serviceNames.forEach((serviceName) => choices.push({

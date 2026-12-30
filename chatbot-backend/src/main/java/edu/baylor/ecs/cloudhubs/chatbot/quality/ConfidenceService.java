@@ -30,6 +30,18 @@ public class ConfidenceService {
         List<String> matchedEntities,
         List<MissingEvidence> missingEvidence
     ) {
+        return assess(intent, evidenceItems, citations, flags, matchedEntities, missingEvidence, false);
+    }
+
+    public ConfidenceAssessment assess(
+        QuestionIntent intent,
+        List<EvidenceItem> evidenceItems,
+        List<CitationItem> citations,
+        List<ChatbotFlag> flags,
+        List<String> matchedEntities,
+        List<MissingEvidence> missingEvidence,
+        boolean directLookup
+    ) {
         List<EvidenceItem> safeEvidence = evidenceItems == null ? List.of() : evidenceItems;
         List<CitationItem> safeCitations = citations == null ? List.of() : citations;
         EnumSet<ChatbotFlag> flagSet = (flags == null || flags.isEmpty())
@@ -63,23 +75,92 @@ public class ConfidenceService {
         if (truncated) reasons.add("truncated_context");
         if (insufficient) reasons.add("missing_required_evidence");
         if (providerUnavailable) reasons.add("provider_unavailable");
+        if (stale) reasons.add("stale_context");
+        if (citationValidationFailed) reasons.add("citation_validation_failed");
+        boolean overview = directLookup && !safeEvidence.isEmpty()
+            && safeEvidence.stream().allMatch(e -> "ir-overview".equals(e.getConfidenceSource()));
+        boolean inventory = directLookup && !safeEvidence.isEmpty()
+            && safeEvidence.stream().allMatch(e -> e.getArtifactType() == EvidenceArtifactType.IR
+                && "ir-service-inventory".equals(e.getConfidenceSource()));
+        boolean antiPatterns = directLookup && safeEvidence.size() == 1 && hasIr
+            && "ir-anti-patterns".equals(safeEvidence.getFirst().getConfidenceSource());
+        boolean incomplete = safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection);
+        if (antiPatterns) {
+            reasons.add(insufficient ? "missing_anti_pattern_findings" : "recorded_anti_pattern_findings");
+        } else if (inventory) {
+            reasons.add(incomplete || partial ? "incomplete_service_inventory" : "complete_service_inventory");
+        } else if (overview) {
+            reasons.add(incomplete ? "incomplete_ir_inventory" : "full_ir_inventory");
+            if (safeEvidence.size() > 1) reasons.add("static_links");
+        } else if (incomplete) reasons.add("selected_excerpts");
 
         ConfidenceAssessment assessment = new ConfidenceAssessment();
         assessment.setReasons(new ArrayList<>(reasons));
 
         if (insufficient || safeEvidence.isEmpty()) {
             assessment.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
-            assessment.setRationale("Required architecture evidence is missing for this query scope.");
+            assessment.setRationale(citationValidationFailed ? "The answer lacked a verifiable evidence citation."
+                : antiPatterns ? "The selected services have no verifiable anti-pattern findings in this snapshot."
+                : "Required evidence is missing for this question in the active scope.");
             return assessment;
         }
 
         if (citationValidationFailed || stale || truncated || providerUnavailable) {
             assessment.setConfidence(ChatbotConfidence.LOW);
-            assessment.setRationale("Evidence quality or citation validation concerns reduce confidence.");
+            assessment.setRationale(citationValidationFailed ? "At least one source reference could not be verified."
+                : truncated ? "Some relevant material did not fit in the model's input. The answer may omit details."
+                : stale ? "The selected results may be out of date." : "A required evidence source was unavailable.");
             return assessment;
         }
 
-        if (exactMatch && hasIr && hasGraph && !safeCitations.isEmpty()) {
+        // An exact IR lookup requires a citation to the matching record. A graph is unnecessary.
+        Set<String> citedIds = new HashSet<>();
+        for (CitationItem c : safeCitations) {
+            if (c != null && !StringUtils.isBlank(c.getArtifactId())) citedIds.add(c.getArtifactId());
+        }
+        List<EvidenceItem> cited = safeEvidence.stream().filter(e -> citedIds.contains(e.getArtifactId())).toList();
+        if (antiPatterns) {
+            boolean verified = !cited.isEmpty() && !partial && !incomplete;
+            assessment.setConfidence(verified ? ChatbotConfidence.HIGH : ChatbotConfidence.LOW);
+            assessment.setRationale(verified
+                ? "The counts and service names come directly from recorded flags. Each flag still needs review."
+                : "Some service entries or anti-pattern annotations could not be verified.");
+            return assessment;
+        }
+        if (inventory) {
+            boolean supported = cited.size() == safeEvidence.size();
+            if (!supported) {
+                reasons.add("citation_validation_failed");
+                assessment.setReasons(new ArrayList<>(reasons));
+            }
+            boolean verified = supported && !incomplete && flagSet.isEmpty();
+            assessment.setConfidence(verified ? ChatbotConfidence.HIGH : ChatbotConfidence.LOW);
+            assessment.setRationale(!supported ? "The inventory lacks a matching source reference."
+                : verified ? "The service names and total come directly from the complete list in the selected snapshot."
+                : "Missing, invalid or duplicate service entries prevent a complete inventory from being verified.");
+            return assessment;
+        }
+        if (overview) {
+            boolean supported = cited.size() == safeEvidence.size();
+            assessment.setConfidence(!supported || incomplete ? ChatbotConfidence.LOW : ChatbotConfidence.MEDIUM);
+            assessment.setRationale(!supported ? "Part of this summary lacks a matching source."
+                : incomplete ? "Some component names or route details were missing or ambiguous in the snapshot."
+                : safeEvidence.size() == 1 ? "The counts cover the whole snapshot. It doesn't establish how the components connect."
+                : "The counts cover the whole snapshot. The connections come from the code and may differ from live traffic.");
+            return assessment;
+        }
+        boolean exactDirect = cited.stream().anyMatch(e -> "ir-context-direct".equals(e.getConfidenceSource())
+            && ((intent == QuestionIntent.ENDPOINT_LOOKUP && e.getArtifactType() == EvidenceArtifactType.ENDPOINT)
+                || (intent == QuestionIntent.SERVICE_LOOKUP && e.getArtifactType() == EvidenceArtifactType.IR))
+            && !safeMatched.isEmpty() && safeMatched.stream().allMatch(entity -> matches(e, entity)));
+        if (directLookup && !partial && exactDirect && cited.size() == 1 && safeEvidence.size() == 1) {
+            reasons.add("direct_ir_lookup");
+            assessment.setReasons(new ArrayList<>(reasons));
+            assessment.setConfidence(ChatbotConfidence.HIGH);
+            assessment.setRationale("The citation directly identifies the requested service or route in the active IR.");
+            return assessment;
+        }
+        if (!partial && hasIr && hasGraph && hasExactMatch(safeMatched, cited)) {
             assessment.setConfidence(ChatbotConfidence.HIGH);
             assessment.setRationale("Exact entity match is supported by IR and graph evidence with citations.");
             return assessment;
@@ -87,13 +168,22 @@ public class ConfidenceService {
 
         if (!safeEvidence.isEmpty()) {
             assessment.setConfidence(ChatbotConfidence.MEDIUM);
-            assessment.setRationale("Relevant evidence exists but support is partial or not fully cross-validated.");
+            assessment.setRationale(safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)
+                ? "The answer uses selected excerpts. The full result may contain additional findings."
+                : "Relevant evidence exists but support is partial or not fully cross-validated.");
             return assessment;
         }
 
         assessment.setConfidence(ChatbotConfidence.LOW);
         assessment.setRationale("Only weak evidence signals were available.");
         return assessment;
+    }
+
+    private boolean matches(EvidenceItem item, String entity) {
+        return entity != null && !entity.isBlank() && (entity.equalsIgnoreCase(item.getServiceName())
+            || entity.equalsIgnoreCase(item.getEntityName()) || entity.equalsIgnoreCase(item.getEndpointPath())
+            || (item.getHttpMethod() != null && item.getEndpointPath() != null
+                && entity.equalsIgnoreCase(item.getHttpMethod() + " " + item.getEndpointPath())));
     }
 
     private boolean hasExactMatch(List<String> matchedEntities, List<EvidenceItem> evidenceItems) {

@@ -74,12 +74,14 @@ export interface ChatbotContext {
     // DB-loaded, or locally uploaded). Lets the chatbot answer from IRs that were never
     // persisted to the backend, without the chatbot service having to fetch them.
     irPayload?: unknown;
+    irCacheToken?: string;
 }
 
 export interface ChatbotWorkflowEvidence {
     cardId: string;
     cardType: string;
     summary: string;
+    partial?: boolean;
     serviceName?: string;
 }
 
@@ -88,6 +90,7 @@ export interface ChatbotContextRefreshRequest {
 }
 
 export interface ChatbotContextRefreshResponse {
+    irCacheToken?: string;
     success: boolean;
     refreshedArtifactCountsByType: Record<string, number>;
     unavailableProviders: string[];
@@ -110,6 +113,8 @@ export interface ChatbotQueryRequest {
 }
 
 export interface CitationItem {
+    /** Reference in this answer, e.g. E7. The server may return a sparse set in citation order. */
+    evidenceLabel?: string;
     artifactType: string;
     artifactId: string;
     artifactName: string;
@@ -135,6 +140,9 @@ export type ChatbotFlag =
     | "model_unavailable";
 
 export interface ChatbotResponse {
+    /** Browser measurement including preparation, upload, cache recovery and response parsing. */
+    roundTripMs?: number;
+    irCacheToken?: string;
     answer: string;
     citations: CitationItem[];
     confidence: ChatbotConfidence;

@@ -2,6 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { ChatbotContext } from "../../services/types";
 import { ApplyResult } from "../pipeline/planning/pipelineApplier";
 import { ValidatedSuggestion } from "../pipeline/planning/pipelineValidator";
+import { irRevision } from "./IrTransport";
+import { workflowEvidenceVersion } from "../pipeline/workflowEvidence";
 import { useChatbotState } from "./useChatbotState";
 import ChatComposer from "./ChatComposer";
 import ChatMessage from "./ChatMessage";
@@ -70,9 +72,7 @@ const guidedBranchContextKey = (scope?: Partial<ChatbotContext>): string => {
         scope?.selectedService,
         scope?.selectedEndpoint,
     ];
-    (scope?.workflowEvidence ?? []).forEach((item) => {
-        values.push(item.cardId, item.cardType, item.serviceName, item.summary);
-    });
+    values.push(String(irRevision(scope?.irPayload)), workflowEvidenceVersion(scope?.workflowEvidence));
     values.forEach((value) => {
         if (!value) return;
         for (let index = 0; index < value.length; index++) {
@@ -113,18 +113,11 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
             : undefined;
         return getContextEntries(effectiveContext);
     }, [activeContext, guidedScope, pinnedConversation]);
-    const conversationContext = useMemo(() => {
-        const pinnedScope = pinnedConversation?.scope;
-        const hasPinnedScope = Boolean(pinnedScope && Object.values(pinnedScope).some((value) => Boolean(value)));
-        return activeContext !== undefined || hasPinnedScope
-            ? { ...(activeContext ?? {}), ...(pinnedScope ?? {}) }
-            : undefined;
-    }, [activeContext, pinnedConversation]);
     const guidedSuggestionKey = useMemo(
         () => [
             `active:${guidedBranchContextKey(activeContext)}`,
             ...workflowQuestionSuggestions.map((suggestion) => {
-                const branchKey = suggestion.contextKey || guidedBranchContextKey(suggestion.choices[0]?.scope);
+                const branchKey = [suggestion.contextKey, guidedBranchContextKey(suggestion.choices[0]?.scope)].join("|");
                 return `${suggestion.intentId}:${branchKey}:${suggestion.choices.map((choice) => choice.id).join(",")}`;
             }),
         ].join("|"),
@@ -137,12 +130,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
         refreshLoading, refreshResult, refreshError, localStaleContext,
         sendQuestion, retryLastFailed, clearConversation, refreshHealth, refreshContext, canRetry,
         appendPipelineMessage, updatePipelineSuggestions
-    } = useChatbotState(
-        contextEntries.length > 0 || Boolean(conversationContext?.workflowEvidence?.length)
-            ? conversationContext
-            : undefined,
-        pinnedConversation?.branchKey
-    );
+    } = useChatbotState(activeContext, pinnedConversation?.branchKey, pinnedConversation?.scope);
 
     // Build mode: planning needs only the goal and the capability catalog, not an analysis context.
     const planner = usePipelinePlanner();
@@ -194,7 +182,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
     useEffect(() => { refreshHealth(); }, [refreshHealth]);
     useEffect(() => { if (isOpen) refreshHealth(); }, [isOpen, refreshHealth]);
 
-    const onSubmit = async () => {
+    const onSubmit = () => {
         const text = input.trim();
         if (isBuildMode) {
             if (!text || planner.isPlanning || planningUnavailable) return;
@@ -202,7 +190,8 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
             return;
         }
         if (!text || loading) return;
-        await sendQuestion(text, guidedScope);
+        // Clear this draft on dispatch. A late response must never clear a newer draft.
+        void sendQuestion(text, guidedScope);
         setInput("");
         setHasGuidedDraft(false);
         setGuidedScope({});
@@ -212,8 +201,11 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
 
     const chooseGuidedFocus = (suggestion: GuidedQuestionSuggestion, choice: GuidedQuestionChoice) => {
         const scope = choice.scope ?? {};
-        const branchKey = suggestion.contextKey || guidedBranchContextKey(choice.scope);
-        setPinnedConversation({ branchKey, scope });
+        // Only the snapshot and workflow branch stay pinned. The first question carries
+        // the guided choice, and subsequent questions can change their own focus.
+        const branch = { ...scope, selectedService: undefined, selectedEndpoint: undefined };
+        const branchKey = suggestion.contextKey || guidedBranchContextKey(branch);
+        setPinnedConversation({ branchKey, scope: branch });
         setInput(suggestion.buildQuestion(choice));
         setHasGuidedDraft(true);
         setGuidedScope(scope);
@@ -222,8 +214,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
     };
 
     const handleComposerChange = (value: string) => {
-        // Editing away a guided draft opts out of its scope; a sent draft keeps the pin.
-        if (hasGuidedDraft) setPinnedConversation(null);
+        // Editing a guided draft drops its focus while retaining the chosen IR branch.
         setInput(value);
         setHasGuidedDraft(false);
         setGuidedScope({});

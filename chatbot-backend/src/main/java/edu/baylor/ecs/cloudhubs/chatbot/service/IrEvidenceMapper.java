@@ -5,7 +5,6 @@ import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceArtifactType;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -40,68 +39,10 @@ final class IrEvidenceMapper {
      *     endpoint-scoped.
      */
     static List<EvidenceItem> mapIrToEvidence(JsonNode irRoot, String irVersionLabel, int maxItems, boolean includeEndpoints) {
-        List<EvidenceItem> items = new ArrayList<>();
-        if (irRoot == null || !irRoot.isObject()) {
-            return items;
-        }
-
-        String systemName = textOrNull(irRoot.get("name"));
-        String commitId = textOrNull(irRoot.get("commitID"));
-        JsonNode microservices = irRoot.path("microservices");
-        if (!microservices.isArray()) {
-            return items;
-        }
-
-        Instant now = Instant.now();
-        for (JsonNode microservice : microservices) {
-            if (items.size() >= maxItems) {
-                break;
-            }
-            String serviceName = textOrNull(microservice.get("name"));
-            if (serviceName == null) {
-                continue;
-            }
-            String servicePath = textOrNull(microservice.get("path"));
-            JsonNode controllers = microservice.path("controllers");
-            int controllerCount = controllers.isArray() ? controllers.size() : 0;
-            int endpointCount = countEndpoints(controllers);
-
-            items.add(buildServiceEvidence(
-                irVersionLabel, commitId, systemName, serviceName, servicePath, controllerCount, endpointCount, now));
-
-            if (includeEndpoints && controllers.isArray()) {
-                for (JsonNode controller : controllers) {
-                    if (items.size() >= maxItems) {
-                        break;
-                    }
-                    items.addAll(buildEndpointEvidence(
-                        irVersionLabel, commitId, serviceName, controller, maxItems - items.size(), now));
-                }
-            }
-        }
-        return items;
+        return new IrEvidenceIndex(irRoot, irVersionLabel).all(includeEndpoints, maxItems);
     }
 
-    private static int countEndpoints(JsonNode controllers) {
-        if (!controllers.isArray()) {
-            return 0;
-        }
-        int count = 0;
-        for (JsonNode controller : controllers) {
-            for (JsonNode method : controller.path("methods")) {
-                if (isEndpointMethod(method)) {
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    private static boolean isEndpointMethod(JsonNode method) {
-        return hasText(method.get("httpMethod")) && hasText(method.get("url"));
-    }
-
-    private static EvidenceItem buildServiceEvidence(
+    static EvidenceItem buildServiceEvidence(
         String irVersionLabel, String commitId, String systemName, String serviceName,
         String servicePath, int controllerCount, int endpointCount, Instant timestamp
     ) {
@@ -113,6 +54,7 @@ final class IrEvidenceMapper {
         item.setServiceName(serviceName);
         item.setEntityName(serviceName);
         item.setEntityType("MICROSERVICE");
+        item.setEndpointCount(endpointCount);
         item.setLocationHint(valueOrNA(servicePath));
         item.setConfidenceSource("ir-context-direct");
         item.setSupportStrength(1.0);
@@ -123,52 +65,29 @@ final class IrEvidenceMapper {
         return item;
     }
 
-    private static List<EvidenceItem> buildEndpointEvidence(
-        String irVersionLabel, String commitId, String serviceName, JsonNode controller, int remainingCapacity, Instant timestamp
+    static EvidenceItem buildEndpointEvidence(
+        String irVersionLabel, String commitId, IrEvidenceIndex.Endpoint ep, Instant timestamp
     ) {
-        List<EvidenceItem> items = new ArrayList<>();
-        if (remainingCapacity <= 0) {
-            return items;
-        }
-        String controllerName = textOrNull(controller.get("name"));
-        String controllerPath = textOrNull(controller.get("path"));
-        JsonNode methods = controller.path("methods");
-        if (!methods.isArray()) {
-            return items;
-        }
-        for (JsonNode method : methods) {
-            if (items.size() >= remainingCapacity) {
-                break;
-            }
-            if (!isEndpointMethod(method)) {
-                continue;
-            }
-            String httpMethod = textOrNull(method.get("httpMethod")).toUpperCase(Locale.ROOT);
-            String url = textOrNull(method.get("url"));
-            String methodName = textOrNull(method.get("name"));
-            String entityName = joinEntityName(controllerName, methodName);
-
-            EvidenceItem item = new EvidenceItem();
-            item.setArtifactType(EvidenceArtifactType.ENDPOINT);
-            item.setArtifactId(endpointArtifactId(irVersionLabel, serviceName, httpMethod, url));
-            item.setArtifactVersion(irVersionLabel);
-            item.setCommitId(commitId);
-            item.setServiceName(serviceName);
-            item.setEntityName(entityName);
-            item.setEntityType("ENDPOINT");
-            item.setEndpointPath(url);
-            item.setHttpMethod(httpMethod);
-            item.setSourcePath(controllerPath);
-            item.setLocationHint(url);
-            item.setConfidenceSource("ir-context-direct");
-            item.setSupportStrength(1.0);
-            item.setTimestamp(timestamp);
-            item.setContentText(String.format(Locale.ROOT,
-                "%s %s is implemented by %s in service '%s' (%s).",
-                httpMethod, url, entityName, serviceName, valueOrNA(controllerPath)));
-            items.add(item);
-        }
-        return items;
+        String entityName = joinEntityName(ep.controller(), ep.methodName());
+        EvidenceItem item = new EvidenceItem();
+        item.setArtifactType(EvidenceArtifactType.ENDPOINT);
+        item.setArtifactId(endpointArtifactId(irVersionLabel, ep.service(), ep.method(), ep.path()));
+        item.setArtifactVersion(irVersionLabel);
+        item.setCommitId(commitId);
+        item.setServiceName(ep.service());
+        item.setEntityName(entityName);
+        item.setEntityType("ENDPOINT");
+        item.setEndpointPath(ep.path());
+        item.setHttpMethod(ep.method());
+        item.setSourcePath(ep.sourcePath());
+        item.setLocationHint(ep.path());
+        item.setConfidenceSource("ir-context-direct");
+        item.setSupportStrength(1.0);
+        item.setTimestamp(timestamp);
+        item.setContentText(String.format(Locale.ROOT,
+            "%s %s is implemented by %s in service '%s' (%s).",
+            ep.method(), ep.path(), entityName, ep.service(), valueOrNA(ep.sourcePath())));
+        return item;
     }
 
     private static String serviceArtifactId(String irVersionLabel, String serviceName) {
@@ -184,14 +103,6 @@ final class IrEvidenceMapper {
             return valueOrNA(methodName);
         }
         return controllerName + "." + valueOrNA(methodName);
-    }
-
-    private static String textOrNull(JsonNode node) {
-        return node == null || node.isNull() ? null : node.asText(null);
-    }
-
-    private static boolean hasText(JsonNode node) {
-        return node != null && !node.isNull() && !node.asText("").isBlank();
     }
 
     private static boolean isBlank(String value) {

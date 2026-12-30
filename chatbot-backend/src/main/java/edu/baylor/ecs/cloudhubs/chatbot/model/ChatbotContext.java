@@ -1,5 +1,7 @@
 package edu.baylor.ecs.cloudhubs.chatbot.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import lombok.Getter;
@@ -31,6 +33,16 @@ public class ChatbotContext {
      * uploaded IRs (never persisted server-side) chatbot-answerable.
      */
     private JsonNode irPayload;
+
+    /** Request-only bearer capability for an indexed inline IR. Omit irPayload when using it. */
+    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
+    private String irCacheToken;
+
+    // Set by the provider for this request only. Clients cannot populate these fields.
+    @JsonIgnore
+    private String issuedIrCacheToken;
+    @JsonIgnore
+    private boolean irCacheHit;
 
     public ChatbotContext(
         String systemName,

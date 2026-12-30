@@ -13,6 +13,9 @@ import java.time.Instant;
 @NoArgsConstructor
 @AllArgsConstructor
 public class ChatbotHealthResponse {
+    public static final String QA_REVISION = "ir-overview-v2";
+    public String getQaRevision() { return QA_REVISION; }
+
     private String status;
     private String provider;
     private String model;

@@ -78,7 +78,14 @@ public class OllamaLocalLlmAdapter extends AbstractHttpLocalLlmAdapter {
         }
         String model = root.path("model").asText(config.getModel());
         String finishReason = root.path("done_reason").asText(null);
-        return new LocalLlmResult(contentNode.asText(), model, supportedProvider().name(), statusCode, finishReason);
+        LocalLlmResult result = new LocalLlmResult(contentNode.asText(), model, supportedProvider().name(), statusCode, finishReason);
+        Map<String, Long> metrics = new LinkedHashMap<>();
+        for (String key : List.of("load_duration", "prompt_eval_duration", "eval_duration",
+                "total_duration", "prompt_eval_count", "eval_count")) {
+            if (root.path(key).isIntegralNumber()) metrics.put(key, root.path(key).asLong());
+        }
+        result.setMetrics(Map.copyOf(metrics));
+        return result;
     }
 
     private Map<String, String> message(String role, String content) {

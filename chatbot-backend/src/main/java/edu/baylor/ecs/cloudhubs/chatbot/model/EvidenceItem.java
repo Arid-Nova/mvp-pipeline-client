@@ -5,6 +5,7 @@ import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import edu.baylor.ecs.cloudhubs.chatbot.util.StringUtils;
+
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -33,6 +34,10 @@ public class EvidenceItem {
     private Double supportStrength;
     @JsonAlias("content")
     private String contentText;
+    @JsonIgnore
+    private boolean partialProjection;
+    @JsonIgnore
+    private Integer endpointCount;
     private JsonNode structuredPayload;
 
     @JsonFormat(shape = JsonFormat.Shape.STRING)

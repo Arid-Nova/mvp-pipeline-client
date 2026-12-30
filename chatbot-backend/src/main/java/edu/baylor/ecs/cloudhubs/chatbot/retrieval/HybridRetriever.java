@@ -27,13 +27,32 @@ import java.util.stream.Collectors;
 public class HybridRetriever {
 
     private static final Pattern SERVICE_PATTERN = Pattern.compile("\\b([a-zA-Z0-9_-]*service[a-zA-Z0-9_-]*)\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern ENDPOINT_PATTERN = Pattern.compile("(/[a-zA-Z0-9_\\-/{}]+)");
-    private static final Pattern METHOD_PATH_PATTERN = Pattern.compile("\\b(GET|POST|PUT|PATCH|DELETE)\\s+(/[a-zA-Z0-9_\\-/{}]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern FOLLOW_UP_PRONOUN_PATTERN = Pattern.compile("\\b(it|that service|that endpoint|that one|them)\\b", Pattern.CASE_INSENSITIVE);
+    // Keep version dots and the IR's {?} route placeholder. Exclude terminal sentence punctuation.
+    public static final String ROUTE = "/[a-zA-Z0-9_./{}?~%:-]*[a-zA-Z0-9_/}~%-]";
+    private static final Pattern ENDPOINT_PATTERN = Pattern.compile("(" + ROUTE + ")");
+    private static final Pattern METHOD_PATH_PATTERN = Pattern.compile("\\b(GET|POST|PUT|PATCH|DELETE)\\s+(" + ROUTE + ")", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DEPENDENCY_TERMS = Pattern.compile(
+        "(?i)\\b(?:depend|depends|dependent|dependents|dependency|dependencies|upstream|downstream|transitive|call|calls|calling|caller|callers|called)\\b");
+    private static final Pattern DIRECT_PAIR = Pattern.compile(
+        "^(?:(?:does|do|can)\\s+)?([a-z0-9_.-]+)\\s+(?:calls?|depends?\\s+on)\\s+([a-z0-9_.-]+?)\\s*[?.!]*$");
+
+    public static boolean isDependencyQuestion(String question) {
+        return question != null && DEPENDENCY_TERMS.matcher(ENDPOINT_PATTERN.matcher(question).replaceAll(" ")).find();
+    }
+
+    private static final Pattern FOLLOW_UP_PRONOUN_PATTERN = Pattern.compile("\\b(it|its|that service|this service|that endpoint|that one|them|their)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern AGGREGATE_MICROSERVICE_PATTERN = Pattern.compile(
         "\\b(how many|count|number of|list|show)\\s+(micro\\s*services?|microservices?|services?)\\b",
         Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern SYSTEM_COUNT = Pattern.compile(
+        "(?i)^(?:please\\s+)?(?:how many|count(?: the)?|(?:what is the )?number of)\\s+(?:micro\\s*)?services?"
+        + "(?:\\s+are there|\\s+are)?(?:\\s+in (?:the |this |my |our |the active )?(?:system|architecture|application|ir|snapshot))?\\s*[?.!]*$");
+
+    public static boolean isMicroserviceCountQuestion(String question) {
+        return question != null && SYSTEM_COUNT.matcher(question.trim()).matches();
+    }
+
     private static final List<String> RISK_TERMS = List.of(
         "risk", "smell", "anti-pattern", "antipattern", "bottleneck", "cycle", "coupled", "architecture issue"
     );
@@ -50,14 +69,51 @@ public class HybridRetriever {
         String safeQuestion = question == null ? "" : question.trim();
         List<EvidenceItem> safeEvidence = evidenceItems == null ? List.of() : evidenceItems;
 
-        QuestionIntent intent = classify(safeQuestion);
-        List<String> queryEntities = extractQueryEntities(safeQuestion, context);
+        List<String> cardTypes = WorkflowQuestion.sources(safeQuestion);
+        boolean count = isMicroserviceCountQuestion(safeQuestion);
+        QuestionIntent intent = count ? QuestionIntent.ARCHITECTURE_TOPOLOGY
+            : cardTypes.isEmpty() ? classify(safeQuestion) : QuestionIntent.WORKFLOW_RESULT;
+        List<String> queryEntities = count ? List.of() : extractQueryEntities(safeQuestion, context);
+        if (!cardTypes.isEmpty()) {
+            // Apply this filter before either structured matching or the fallback scan.
+            safeEvidence = safeEvidence.stream().filter(item -> WorkflowQuestion.matches(item, cardTypes))
+                .filter(item -> WorkflowQuestion.matchesReference(item, safeQuestion)).toList();
+        } else if (count) {
+            safeEvidence = safeEvidence.stream().filter(item -> item.getArtifactType() == EvidenceArtifactType.SERVICE
+                || "MICROSERVICE".equalsIgnoreCase(item.getEntityType())).toList();
+        } else if (intent == QuestionIntent.ENDPOINT_LOOKUP && METHOD_PATH_PATTERN.matcher(safeQuestion).find()) {
+            // A matching path on a different HTTP verb must never answer an exact route lookup.
+            Matcher matcher = METHOD_PATH_PATTERN.matcher(safeQuestion);
+            Set<String> routes = new HashSet<>();
+            while (matcher.find()) routes.add(matcher.group(1).toUpperCase(Locale.ROOT) + " " + matcher.group(2));
+            safeEvidence = safeEvidence.stream().filter(item -> item.getArtifactType() == EvidenceArtifactType.ENDPOINT
+                && routes.contains(safe(item.getHttpMethod()).toUpperCase(Locale.ROOT) + " " + item.getEndpointPath())).toList();
+        }
 
+        if (intent == QuestionIntent.DEPENDENCY) {
+            // The index can resolve bare service names (e.g. "api") that do not match SERVICE_PATTERN.
+            if (queryEntities.isEmpty()) {
+                queryEntities = safeEvidence.stream()
+                    .filter(e -> e.getArtifactType() == EvidenceArtifactType.IR && "MICROSERVICE".equals(e.getEntityType()))
+                    .map(EvidenceItem::getServiceName).filter(this::hasValue).distinct().toList();
+            }
+            safeEvidence = dependencyRows(safeQuestion, queryEntities, safeEvidence);
+        }
+        if (!count && intent == QuestionIntent.ARCHITECTURE_TOPOLOGY && queryEntities.isEmpty()) {
+            safeEvidence = IrInventory.compact(safeEvidence);
+        }
+        // The active scope is already in the prompt header. It is not a second source for a fact.
+        if (safeEvidence.stream().anyMatch(e -> e.getArtifactType() != EvidenceArtifactType.CONTEXT_METADATA)) {
+            safeEvidence = safeEvidence.stream().filter(e -> !"active-context".equals(e.getLocationHint())).toList();
+        }
         List<EvidenceItem> structured = structuredLookup(safeQuestion, queryEntities, safeEvidence);
         boolean strictLookup = requiresStrictEntityMatch(intent, queryEntities);
         RetrievalStrategy strategy = structured.isEmpty() ? RetrievalStrategy.TEXT_RANKED : RetrievalStrategy.STRUCTURED;
         List<EvidenceItem> selected;
-        if (!structured.isEmpty()) {
+        if (count) {
+            selected = safeEvidence;
+            strategy = RetrievalStrategy.STRUCTURED;
+        } else if (!structured.isEmpty()) {
             selected = structured;
         } else if (strictLookup) {
             selected = List.of();
@@ -67,9 +123,17 @@ public class HybridRetriever {
 
         List<MissingEvidence> missing = new ArrayList<>();
         if (upstreamMissingEvidence != null) {
-            missing.addAll(upstreamMissingEvidence);
+            for (MissingEvidence issue : upstreamMissingEvidence) {
+                if (issue != null && issue.getArtifactType() == EvidenceArtifactType.GRAPH
+                    && intent != QuestionIntent.DEPENDENCY && intent != QuestionIntent.ARCHITECTURE_TOPOLOGY) continue;
+                missing.add(issue);
+            }
         }
 
+        if (!cardTypes.isEmpty() && selected.isEmpty()) {
+            missing.add(new MissingEvidence(EvidenceArtifactType.CONTEXT_METADATA,
+                "Missing matching completed workflow result.", String.join("|", cardTypes)));
+        }
         if (selected.isEmpty() && !queryEntities.isEmpty()) {
             missing.add(new MissingEvidence(
                 missingTypeForIntent(intent),
@@ -96,33 +160,57 @@ public class HybridRetriever {
         return result;
     }
 
+    private List<EvidenceItem> dependencyRows(String question, List<String> entities, List<EvidenceItem> rows) {
+        String q = question.toLowerCase(Locale.ROOT);
+        Matcher pair = DIRECT_PAIR.matcher(q);
+        boolean explicitPair = pair.matches() && !Set.of("who", "what", "which", "it").contains(pair.group(1))
+            && !Set.of("who", "what", "which", "it").contains(pair.group(2));
+        String name = entities.size() == 1 ? entities.get(0) : "";
+        String target = Pattern.quote(name.toLowerCase(Locale.ROOT));
+        boolean incoming = !name.isBlank() && q.matches(".*\\b(?:depends? on|calls?|callers of|upstream of)\\s+"
+            + target + "[?.!]*$");
+        boolean outgoing = !name.isBlank() && (q.matches(".*\\b" + target + "\\s+(?:depends? on|calls?)[?.!]*$")
+            || q.matches(".*\\b(?:dependencies of|dependencies for|downstream of)\\s+" + target + "[?.!]*$"));
+        return rows.stream().filter(e -> e.getArtifactType() == EvidenceArtifactType.GRAPH
+            || e.getArtifactType() == EvidenceArtifactType.DEPENDENCY)
+            .filter(e -> {
+                if (!"ir-static-dependency".equals(e.getConfidenceSource())) return true;
+                // A single static hop cannot certify a transitive path or a specific runtime call.
+                if (q.contains("transitive") || METHOD_PATH_PATTERN.matcher(question).find()) return false;
+                if (explicitPair) return pair.group(1).equalsIgnoreCase(e.getServiceName())
+                    && pair.group(2).equalsIgnoreCase(e.getEntityName());
+                if (incoming) return name.equalsIgnoreCase(e.getEntityName());
+                if (outgoing) return name.equalsIgnoreCase(e.getServiceName());
+                return true;
+            }).toList();
+    }
+
     private QuestionIntent classify(String question) {
         String q = question == null ? "" : question.toLowerCase(Locale.ROOT);
         if (q.isBlank()) {
             return QuestionIntent.UNSUPPORTED_SPECULATIVE;
         }
+        if (isDependencyQuestion(question)) return QuestionIntent.DEPENDENCY;
+        if (METHOD_PATH_PATTERN.matcher(question).find()) return QuestionIntent.ENDPOINT_LOOKUP;
         if (q.contains("topology") || q.contains("system architecture") || q.contains("system design") || q.contains("component diagram")) {
             return QuestionIntent.ARCHITECTURE_TOPOLOGY;
         }
         if (AGGREGATE_MICROSERVICE_PATTERN.matcher(question == null ? "" : question).find()) {
             return QuestionIntent.ARCHITECTURE_TOPOLOGY;
         }
-        if (q.contains("depends on") || q.contains("what depends") || q.contains("transitive") || q.contains("call")) {
-            return QuestionIntent.DEPENDENCY;
-        }
-        if (METHOD_PATH_PATTERN.matcher(question).find() || q.contains("endpoint") || q.contains("url") || q.contains("route")) {
+        if (q.contains("endpoint") || q.contains("url") || q.contains("route")) {
             return QuestionIntent.ENDPOINT_LOOKUP;
         }
         if (SERVICE_PATTERN.matcher(question).find() || q.contains("service")) {
             return QuestionIntent.SERVICE_LOOKUP;
         }
-        if (q.contains("architecture") || q.contains("system") || q.contains("component")) {
+        if (q.contains("architecture") || q.contains("system") || q.contains("component") || q.contains("snapshot")) {
             return QuestionIntent.ARCHITECTURE_TOPOLOGY;
         }
         return QuestionIntent.UNSUPPORTED_SPECULATIVE;
     }
 
-    private List<String> extractQueryEntities(String question, EvidenceQueryContext context) {
+    public List<String> extractQueryEntities(String question, EvidenceQueryContext context) {
         Set<String> entities = new HashSet<>();
         if (context != null && context.getScope() != null) {
             addIfValue(entities, context.getScope().getServiceName());
@@ -130,7 +218,7 @@ public class HybridRetriever {
             addIfValue(entities, context.getScope().getEntityName());
         }
 
-        Matcher serviceMatcher = SERVICE_PATTERN.matcher(question == null ? "" : question);
+        Matcher serviceMatcher = SERVICE_PATTERN.matcher(ENDPOINT_PATTERN.matcher(question == null ? "" : question).replaceAll(" "));
         while (serviceMatcher.find()) {
             addEntityIfSpecific(entities, serviceMatcher.group(1));
         }
@@ -146,7 +234,7 @@ public class HybridRetriever {
             addIfValue(entities, methodPath.group(2));
         }
 
-        if (isFollowUpPronounQuestion(question)) {
+        if (entities.isEmpty() && isFollowUpPronounQuestion(question)) {
             for (String entity : citedEntitiesFromHistory(context)) {
                 addIfValue(entities, entity);
             }
@@ -160,7 +248,7 @@ public class HybridRetriever {
         return entities.stream().sorted().toList();
     }
 
-    private boolean isFollowUpPronounQuestion(String question) {
+    public static boolean isFollowUpPronounQuestion(String question) {
         if (question == null || question.isBlank()) {
             return false;
         }
@@ -172,7 +260,8 @@ public class HybridRetriever {
             return List.of();
         }
         Set<String> entities = new HashSet<>();
-        for (ChatbotMessage message : context.getConversationHistory()) {
+        for (int i = context.getConversationHistory().size() - 1; i >= 0; i--) {
+            ChatbotMessage message = context.getConversationHistory().get(i);
             if (message == null || message.getContent() == null) {
                 continue;
             }
@@ -183,12 +272,12 @@ public class HybridRetriever {
                 continue;
             }
             String line = content.substring(idx + marker.length()).split("\\n")[0].trim();
-            if (line.equalsIgnoreCase("none") || line.isBlank()) {
-                continue;
-            }
+            if (line.equalsIgnoreCase("none") || line.isBlank()) break;
             for (String token : line.split(",")) {
+                if (token.trim().startsWith("ir:") || token.trim().startsWith("workflow:")) continue;
                 addIfValue(entities, token);
             }
+            break;
         }
         return entities.stream().toList();
     }
@@ -198,7 +287,8 @@ public class HybridRetriever {
             return List.of();
         }
         Set<String> entities = new HashSet<>();
-        for (ChatbotMessage message : context.getConversationHistory()) {
+        for (int i = context.getConversationHistory().size() - 1; i >= 0; i--) {
+            ChatbotMessage message = context.getConversationHistory().get(i);
             if (message == null || message.getContent() == null) {
                 continue;
             }
@@ -217,6 +307,7 @@ public class HybridRetriever {
             while (endpointMatcher.find()) {
                 addIfValue(entities, endpointMatcher.group(1));
             }
+            break;
         }
         return entities.stream().toList();
     }
@@ -433,7 +524,8 @@ public class HybridRetriever {
         if (queryEntities == null || queryEntities.isEmpty()) {
             return false;
         }
-        return intent == QuestionIntent.SERVICE_LOOKUP
+        return intent == QuestionIntent.WORKFLOW_RESULT
+            || intent == QuestionIntent.SERVICE_LOOKUP
             || intent == QuestionIntent.ENDPOINT_LOOKUP
             || intent == QuestionIntent.DEPENDENCY;
     }

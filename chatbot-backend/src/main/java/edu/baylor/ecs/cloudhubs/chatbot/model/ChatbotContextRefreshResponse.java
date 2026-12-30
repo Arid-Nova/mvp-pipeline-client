@@ -16,6 +16,8 @@ import java.util.Map;
 @NoArgsConstructor
 @AllArgsConstructor
 public class ChatbotContextRefreshResponse {
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String irCacheToken;
     private boolean success;
     private Map<String, Long> refreshedArtifactCountsByType = new LinkedHashMap<>();
     private List<String> unavailableProviders = new ArrayList<>();

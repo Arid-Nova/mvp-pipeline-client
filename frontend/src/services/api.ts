@@ -611,8 +611,12 @@ export const getChatbotHealth = async (): Promise<ChatbotHealthResponse> => {
 export const sendChatbotQuery = async (request: ChatbotQueryRequest): Promise<ChatbotResponse> => {
     try {
         const response = await CHATBOT_API.post('/chatbot/query', request);
-        return response.data;
+        const data = response.data as ChatbotResponse;
+        return { ...data, flags: (data.flags ?? []).map(flag => flag.toLowerCase() as typeof flag) };
     } catch (error: any) {
+        if (error?.response?.status === 409 && error.response.data?.code === "IR_CACHE_MISS") {
+            throw Object.assign(new Error("The IR snapshot needs to be uploaded again."), { code: "IR_CACHE_MISS" });
+        }
         const msg = normalizeChatbotError(error);
         showError(msg);
         throw new Error(msg);
@@ -624,6 +628,9 @@ export const refreshChatbotContext = async (request: ChatbotContextRefreshReques
         const response = await CHATBOT_API.post('/chatbot/context/refresh', request);
         return response.data;
     } catch (error: any) {
+        if (error?.response?.status === 409 && error.response.data?.code === "IR_CACHE_MISS") {
+            throw Object.assign(new Error("The IR snapshot needs to be uploaded again."), { code: "IR_CACHE_MISS" });
+        }
         const msg = normalizeChatbotError(error);
         showError(msg);
         throw new Error(msg);

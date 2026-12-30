@@ -8,6 +8,7 @@ import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceCitationMapper;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
 import edu.baylor.ecs.cloudhubs.chatbot.model.MissingEvidence;
 import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.QuestionIntent;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.WorkflowQuestion;
 import edu.baylor.ecs.cloudhubs.chatbot.util.StringUtils;
 
 import org.springframework.stereotype.Service;
@@ -26,15 +27,24 @@ import java.util.regex.Pattern;
 public class EvidenceGuardrailService {
 
     private static final Pattern CITATION_PATTERN = Pattern.compile("\\[(E[^\\]]+)\\]");
-    private static final Pattern FORMAL_VERIFICATION_PATTERN = Pattern.compile("\\bformal\\s+verification\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern VERIFICATION_RESULT_PATTERN = Pattern.compile(
-        "\\b(?:result|results|finding|findings|find|finds|found|outcome|outcomes|verdict|verdicts)\\b",
-        Pattern.CASE_INSENSITIVE
-    );
-    private static final Pattern COMPARISON_QUESTION_PATTERN = Pattern.compile(
-        "\\b(?:compare|comparison|compared|difference|differences|different|contrast|between|versus|vs\\.?|drift|changed|change)\\b",
-        Pattern.CASE_INSENSITIVE
-    );
+    private static final Pattern POSSIBLE_RATING = Pattern.compile("(?i)\\b(?:qualifications?|confidence|certainty|confident|certain)\\b");
+    private static final Pattern ASSESSMENT_HEADING = Pattern.compile(
+        "(?i)^(?:#{1,6}\\h+|[-*]\\h+)?[*_]{0,2}(?:qualifications?|(?:confidence|certainty)(?: level| score)?)"
+            + "[*_]{0,2}\\h*:\\h*[*_]{0,2}\\h*");
+    private static final Pattern SENTENCE_BREAK = Pattern.compile(
+        "(?i)(?<=[.?!])\\h+(?=[a-z*_#])|\\h+(?=[*_]{0,2}(?:qualification|confidence|certainty)[*_]{0,2}:)");
+    private static final String LEVEL = "(?:very\\h+)?(?:high|medium|moderate|low|strong|weak|\\d+(?:\\.\\d+)?%|0\\.\\d+)";
+    private static final Pattern RATING = Pattern.compile("(?i)^[*_]{0,2}(?:"
+        + "(?:(?:my|the) )?(?:confidence|certainty)(?: level| score)?"
+        + "(?: (?:in|of|for) (?:this|the|my) (?:answer|response|assessment))?\\h*(?:is|:|=)\\h*[*_]{0,2}" + LEVEL
+        + "|I(?: am|['’]m) (?:(?:very|highly|fairly|moderately|\\d+%) )?(?:confident|certain)"
+        + "|(?:I have )?" + LEVEL + "\\h+confidence)[*_]{0,2}(?=\\s|[.,:;!?]|$)");
+    private static final Pattern HEADED_LEVEL = Pattern.compile("(?i)^" + LEVEL
+        + "[*_]{0,2}(?=\\h*(?:$|[.,:;!?\\[(]|because\\b|as\\b|but\\b|due to\\b))");
+    private static final Pattern CONTRAST = Pattern.compile("(?i)(?:\\h+(?:but|yet|however|although)\\b[, ]*|;\\h*)");
+    private static final Pattern EXPLANATION = Pattern.compile("(?i)\\b(?:because|as|since)\\h+");
+    private static final Pattern LIMIT = Pattern.compile(
+        "(?i)\\b(?:missing|only|limited|lacks?|unclear|unknown|no|not|unavailable|truncated|incomplete|cannot)\\b");
 
     public ChatbotResponse enforcePreGeneration(
         String question,
@@ -55,6 +65,11 @@ public class EvidenceGuardrailService {
         if (safeEvidence.isEmpty()) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
+            if (intent == QuestionIntent.WORKFLOW_RESULT) {
+                safeResponse.setAnswer("Insufficient evidence: no matching completed card result for "
+                    + String.join(" or ", WorkflowQuestion.sources(question)) + " in the current scope.");
+                return safeResponse;
+            }
             safeResponse.setAnswer(missingSources.isEmpty()
                 ? "Insufficient evidence: no result or architecture evidence is available for this question."
                 : "Insufficient evidence: required evidence is missing. Missing sources: "
@@ -62,6 +77,9 @@ public class EvidenceGuardrailService {
             return safeResponse;
         }
         if (hasMatchingDirectWorkflowEvidence(question, safeEvidence)) {
+            if (safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)) {
+                addFlagIfMissing(safeResponse, ChatbotFlag.PARTIAL);
+            }
             return safeResponse;
         }
         if (!supportedEvidenceIntent) {
@@ -125,21 +143,71 @@ public class EvidenceGuardrailService {
             safeResponse.setConfidence(ChatbotConfidence.LOW);
         }
 
+        // Check invalid labels even in discarded prose, but only let citations on the
+        // remaining facts support the answer. The server supplies the one confidence rating.
+        boolean indexedAnswer = !safeEvidence.isEmpty() && safeEvidence.stream().allMatch(e -> e != null &&
+            ("ir-service-inventory".equals(e.getConfidenceSource()) || "ir-overview".equals(e.getConfidenceSource())));
+        if (!indexedAnswer) safeResponse.setAnswer(withoutModelRatings(safeResponse.getAnswer()));
         List<EvidenceItem> citedEvidence = evidenceCitedByAnswer(safeResponse.getAnswer(), evidenceByLabel);
         safeResponse.setCitations(EvidenceCitationMapper.toCitations(citedEvidence));
+        for (int i = 0; i < safeResponse.getCitations().size(); i++) {
+            // A response may cite [E4] before [E1], or use just one of many sources.
+            int index = safeEvidence.indexOf(citedEvidence.get(i));
+            safeResponse.getCitations().get(i).setEvidenceLabel(StringUtils.evidenceLabel(index));
+        }
 
         if (hasAnswerText(safeResponse) && safeResponse.getCitations().isEmpty()) {
             addFlagIfMissing(safeResponse, ChatbotFlag.CITATION_VALIDATION_FAILED);
             safeResponse.setConfidence(ChatbotConfidence.LOW);
         }
 
-        if (strictEvidenceOnly && hasWeakOnlyEvidence(question, safeEvidence)) {
+        if (!hasAnswerText(safeResponse) || (strictEvidenceOnly && safeResponse.getCitations().isEmpty() && !invalidCitationFound)) {
+            addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
+            safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
+            safeResponse.setAnswer("Insufficient citation support for a grounded answer.");
+        } else if (strictEvidenceOnly && hasWeakOnlyEvidence(question, safeEvidence)) {
             addFlagIfMissing(safeResponse, ChatbotFlag.INSUFFICIENT_EVIDENCE);
             safeResponse.setConfidence(ChatbotConfidence.INSUFFICIENT_EVIDENCE);
             safeResponse.setAnswer("Insufficient evidence: strict evidence-only mode requires stronger direct support.");
         }
 
         return safeResponse;
+    }
+
+    private String withoutModelRatings(String answer) {
+        if (!hasValue(answer) || !POSSIBLE_RATING.matcher(answer).find()) return answer;
+        List<String> lines = new ArrayList<>();
+        boolean afterHeading = false;
+        for (String line : answer.split("\\R")) {
+            if (line.isBlank()) {
+                lines.add("");
+                continue;
+            }
+            List<String> kept = new ArrayList<>();
+            for (String sentence : SENTENCE_BREAK.split(line)) {
+                String text = sentence.strip();
+                Matcher heading = ASSESSMENT_HEADING.matcher(text);
+                boolean labelled = heading.find();
+                if (labelled) text = text.substring(heading.end());
+                boolean allowBareLevel = labelled || afterHeading;
+                afterHeading = labelled && text.isEmpty();
+                if (text.isEmpty()) continue;
+                if (RATING.matcher(text).find() || (allowBareLevel && HEADED_LEVEL.matcher(text).find())) {
+                    // Retain a separate limitation such as "but runtime traffic is unknown".
+                    Matcher caveat = CONTRAST.matcher(text);
+                    if (!caveat.find()) {
+                        caveat = EXPLANATION.matcher(text);
+                        if (!caveat.find() || !LIMIT.matcher(text).find(caveat.end())) continue;
+                    }
+                    text = text.substring(caveat.end()).stripLeading();
+                    if (text.isEmpty()) continue;
+                    text = Character.toUpperCase(text.charAt(0)) + text.substring(1);
+                }
+                kept.add(text);
+            }
+            if (!kept.isEmpty()) lines.add(String.join(" ", kept));
+        }
+        return String.join("\n", lines).strip();
     }
 
     private List<EvidenceItem> evidenceCitedByAnswer(
@@ -198,6 +266,8 @@ public class EvidenceGuardrailService {
             }
         }
         for (MissingEvidence m : retrievalMissing) {
+            if (m != null && m.getArtifactType() == EvidenceArtifactType.GRAPH
+                && intent != QuestionIntent.DEPENDENCY && intent != QuestionIntent.ARCHITECTURE_TOPOLOGY) continue;
             if (m != null && m.getArtifactType() != null) {
                 missing.add(normalizeSourceLabel(m.getArtifactType()));
             }
@@ -240,7 +310,7 @@ public class EvidenceGuardrailService {
         return switch (intent) {
             case ARCHITECTURE_TOPOLOGY -> List.of(EvidenceArtifactType.IR, EvidenceArtifactType.ARCHITECTURE, EvidenceArtifactType.GRAPH);
             case DEPENDENCY -> List.of(EvidenceArtifactType.GRAPH, EvidenceArtifactType.DEPENDENCY);
-            case ENDPOINT_LOOKUP -> List.of(EvidenceArtifactType.IR, EvidenceArtifactType.ENDPOINT);
+            case ENDPOINT_LOOKUP -> List.of(EvidenceArtifactType.ENDPOINT);
             default -> List.of();
         };
     }
@@ -305,28 +375,9 @@ public class EvidenceGuardrailService {
     }
 
     private boolean hasMatchingDirectWorkflowEvidence(String question, List<EvidenceItem> evidenceItems) {
-        if (!asksForFormalVerificationResult(question) || evidenceItems == null || evidenceItems.isEmpty()) {
-            return false;
-        }
-        for (EvidenceItem item : evidenceItems) {
-            if (item != null
-                && item.getArtifactType() == EvidenceArtifactType.CONTEXT_METADATA
-                && "WORKFLOW_CARD".equals(item.getEntityType())
-                && "completed-card:FORMAL_VERIFY".equals(item.getLocationHint())
-                && WorkflowResultEvidenceContextProvider.DIRECT_FORMAL_VERIFICATION_SOURCE.equals(item.getConfidenceSource())
-                && item.getArtifactId() != null
-                && item.getArtifactId().matches("workflow:FORMAL_VERIFY:[A-Za-z0-9:_-]{1,128}")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean asksForFormalVerificationResult(String question) {
-        return question != null
-            && FORMAL_VERIFICATION_PATTERN.matcher(question).find()
-            && VERIFICATION_RESULT_PATTERN.matcher(question).find()
-            && !COMPARISON_QUESTION_PATTERN.matcher(question).find();
+        List<String> types = WorkflowQuestion.sources(question);
+        return !types.isEmpty() && evidenceItems != null
+            && evidenceItems.stream().anyMatch(item -> WorkflowQuestion.matches(item, types));
     }
 
     private boolean allowsRecommendation(QuestionIntent intent) {

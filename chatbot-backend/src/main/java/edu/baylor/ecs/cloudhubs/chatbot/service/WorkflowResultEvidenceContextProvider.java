@@ -83,10 +83,12 @@ public class WorkflowResultEvidenceContextProvider implements EvidenceContextPro
             item.setConfidenceSource("FORMAL_VERIFY".equals(cardType)
                 ? DIRECT_FORMAL_VERIFICATION_SOURCE
                 : "completed-workflow-card-output");
+            item.setPartialProjection(record.path("partial").asBoolean(false));
             item.setSupportStrength(1.0);
             item.setTimestamp(Instant.now());
             item.setContentText("Completed workflow card result for " + cardLabel + " (type=" + cardType
-                + ", cardId=" + cardId + "): " + summary);
+                + ", cardId=" + cardId + "): "
+                + (item.isPartialProjection() ? "Selected excerpts only. " : "") + summary);
             evidence.add(item);
         }
 
