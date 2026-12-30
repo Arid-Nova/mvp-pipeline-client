@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getChatbotHealth, refreshChatbotContext, sendChatbotQuery } from "../../services/api";
 import { ChatbotContext, ChatbotContextRefreshResponse, ChatbotHealthResponse, ChatbotResponse } from "../../services/types";
-import { createIrTransport, irRevision } from "./IrTransport";
+import { createIrTransport, irRevision, isGuidedOverview } from "./IrTransport";
+import { questionFocus, recentFocusHistory } from "./questionFocus";
+import type { QuestionFocus } from "./questionFocus";
 import { selectWorkflowEvidence, workflowEvidenceVersion } from "../pipeline/workflowEvidence";
 import type { PipelineSuggestionSetState } from "./PipelineSuggestionList";
 
@@ -11,6 +13,8 @@ export type ChatMessageModel = {
     role: "user" | "assistant";
     content: string;
     response?: ChatbotResponse;
+    /** Only the two optional focus fields. Never hold raw IR or cache handles on messages. */
+    focus?: QuestionFocus;
     /** Absent for ordinary Q&A turns. Pipeline messages are UI-only (Issue #60, P60-M1-008). */
     kind?: ChatMessageKind;
     pipeline?: PipelineSuggestionSetState;
@@ -164,11 +168,6 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         }
     }, [contextId]);
 
-    const historyMessages = useMemo(
-        () => buildHistoryMessages(messages, contextId, health?.historyMaxMessages ?? 0),
-        [messages, contextId, health?.historyMaxMessages]
-    );
-
     // Refresh the chatbot context and update the state
     const refreshContext = useCallback(async () => {
         const generation = ++syncGeneration.current;
@@ -235,27 +234,41 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
             return;
         }
 
+        const started = performance.now();
         const requestContext = conversationRequestContextRef.current;
         const isRequestContextCurrent = () => conversationRequestContextRef.current === requestContext;
-        const queryContext = toRequestContext({ ...(context ?? {}), ...scopeOverride });
+        const base = toRequestContext({ ...(context ?? {}), ...scopeOverride });
+        const turns = messages.filter(isConversationalMessage);
+        const previous = turns[turns.length - 1]?.focus;
+        const initial = { selectedService: base?.selectedService, selectedEndpoint: base?.selectedEndpoint };
+        const guided = Object.keys(scopeOverride).length > 0;
+        const focus = guided || !base ? initial : questionFocus(question, base.irPayload, previous ?? initial);
+        const queryContext = base ? { ...base, ...focus } : undefined;
+        const historyMessages = buildHistoryMessages(
+            recentFocusHistory(turns, focus), toContextId(queryContext), health?.historyMaxMessages ?? 0
+        );
 
         setError(null);
         setLoading(true);
         setLastFailedQuestion(null);
         setLastFailedScope({});
 
-        setMessages((prev) => trimMessages([...prev, { role: "user", content: question }]));
+        setMessages((prev) => trimMessages([...prev, { role: "user", content: question, focus }]));
 
         try {
-            const projected = queryContext?.workflowEvidence?.length
+            const overview = isGuidedOverview(question, queryContext);
+            const projected = overview
+                ? { ...queryContext, workflowEvidence: undefined }
+                : queryContext?.workflowEvidence?.length
                 ? { ...queryContext, workflowEvidence: selectWorkflowEvidence(
                     queryContext.workflowEvidence, question, queryContext.selectedService) }
                 : queryContext;
             const response = await transport.send(projected, wire => sendChatbotQuery({
                 question,
                 context: wire,
-                messages: historyMessages
+                messages: overview ? [] : historyMessages
             }));
+            const roundTripMs = performance.now() - started;
 
             if (!isRequestContextCurrent()) {
                 return;
@@ -267,8 +280,9 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
                     ...prev,
                     {
                         role: "assistant",
+                        focus,
                         content: response.answer,
-                        response
+                        response: { ...response, roundTripMs }
                     }
                 ]);
             });
@@ -287,6 +301,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
                     ...prev,
                     {
                         role: "assistant",
+                        focus,
                         content: `Unable to answer right now: ${message}`,
                         response: {
                             answer: `Unable to answer right now: ${message}`,
@@ -306,7 +321,7 @@ export const useChatbotState = (activeContext?: ChatbotContext, conversationCont
         } finally {
             setLoading((previous) => isRequestContextCurrent() ? false : previous);
         }
-    }, [context, health?.model, health?.provider, historyMessages, loading, transport]);
+    }, [context, health?.model, health?.provider, health?.historyMaxMessages, messages, loading, transport]);
 
     const retryLastFailed = useCallback(async () => {
         if (!lastFailedQuestion || loading) {

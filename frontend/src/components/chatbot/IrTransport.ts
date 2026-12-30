@@ -22,6 +22,14 @@ export function irScopeKey(context: ChatbotContext): string {
 
 type Scope = { key: string; token?: string; refreshing?: Promise<unknown> };
 
+// The short snapshot suggestion asks exclusively about the selected IR.
+// Avoid ranking card rows or uploading transcript data for this self-contained question.
+export function isGuidedOverview(question: string, context?: ChatbotContext): boolean {
+    return Boolean(context?.irPayload && !context.selectedService && !context.selectedEndpoint
+        && /^explain the architecture represented by the active ir and cite the supporting evidence\. focus on the overall system structure\.?$/i
+            .test(question.trim().replace(/\s+/g, " ")));
+}
+
 /** One handle per mounted chat. No local storage, message history or shared user cache. */
 export function createIrTransport() {
     let active: Scope | undefined;

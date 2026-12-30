@@ -113,6 +113,8 @@ export interface ChatbotQueryRequest {
 }
 
 export interface CitationItem {
+    /** Reference in this answer, e.g. E7. The server may return a sparse set in citation order. */
+    evidenceLabel?: string;
     artifactType: string;
     artifactId: string;
     artifactName: string;
@@ -138,6 +140,8 @@ export type ChatbotFlag =
     | "model_unavailable";
 
 export interface ChatbotResponse {
+    /** Browser measurement including preparation, upload, cache recovery and response parsing. */
+    roundTripMs?: number;
     irCacheToken?: string;
     answer: string;
     citations: CitationItem[];

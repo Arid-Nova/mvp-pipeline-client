@@ -212,8 +212,11 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
 
     const chooseGuidedFocus = (suggestion: GuidedQuestionSuggestion, choice: GuidedQuestionChoice) => {
         const scope = choice.scope ?? {};
-        const branchKey = suggestion.contextKey || guidedBranchContextKey(choice.scope);
-        setPinnedConversation({ branchKey, scope });
+        // Only the snapshot and workflow branch stay pinned. The first question carries
+        // the guided choice, and subsequent questions can change their own focus.
+        const branch = { ...scope, selectedService: undefined, selectedEndpoint: undefined };
+        const branchKey = suggestion.contextKey || guidedBranchContextKey(branch);
+        setPinnedConversation({ branchKey, scope: branch });
         setInput(suggestion.buildQuestion(choice));
         setHasGuidedDraft(true);
         setGuidedScope(scope);
@@ -222,8 +225,7 @@ const ChatbotPanel: React.FC<ChatbotPanelProps> = ({
     };
 
     const handleComposerChange = (value: string) => {
-        // Editing away a guided draft opts out of its scope; a sent draft keeps the pin.
-        if (hasGuidedDraft) setPinnedConversation(null);
+        // Editing a guided draft drops its focus while retaining the chosen IR branch.
         setInput(value);
         setHasGuidedDraft(false);
         setGuidedScope({});
