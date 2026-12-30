@@ -97,6 +97,12 @@ public class IrContextProvider implements EvidenceContextProvider {
                     chat.setIssuedIrCacheToken(cache.register(scope, index));
                     return lookup(index, context, question);
                 }
+                if (IrOverview.requested(question, chat)
+                        || IrServiceInventory.request(question, context.getConversationHistory()) != IrServiceInventory.Request.NONE) {
+                    result.setMissingEvidence(List.of(new MissingEvidence(EvidenceArtifactType.IR,
+                        "No named components were found in the supplied snapshot.", resolveSelector(context))));
+                    return result;
+                }
             }
         }
 
@@ -135,7 +141,11 @@ public class IrContextProvider implements EvidenceContextProvider {
     }
 
     private EvidenceRetrievalResult lookup(IrEvidenceIndex index, EvidenceQueryContext context, String question) {
+        var inventory = IrServiceInventory.request(question, context.getConversationHistory());
+        if (inventory != IrServiceInventory.Request.NONE) return index.inventory(inventory);
+        if (IrOverview.requested(question, context.getChatbotContext())) return index.overview();
         EvidenceRetrievalResult result = new EvidenceRetrievalResult();
+        index.resolveFocus(context, question);
         // Card questions still register or validate the IR, but do not render unrelated IR rows.
         if (!WorkflowQuestion.sources(question).isEmpty()) return result;
         List<String> entities = retriever.extractQueryEntities(question, context);

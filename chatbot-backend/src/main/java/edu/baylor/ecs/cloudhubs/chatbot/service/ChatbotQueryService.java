@@ -12,6 +12,8 @@ import edu.baylor.ecs.cloudhubs.chatbot.retrieval.HybridRetriever;
 import edu.baylor.ecs.cloudhubs.chatbot.retrieval.PromptTokenBudgeter;
 import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.ContextBudgetResult;
 import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.HybridRetrievalResult;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.QuestionIntent;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.model.RetrievalStrategy;
 import edu.baylor.ecs.cloudhubs.chatbot.runtime.LocalLlmClient;
 import edu.baylor.ecs.cloudhubs.chatbot.runtime.LocalLlmException;
 import edu.baylor.ecs.cloudhubs.chatbot.runtime.model.LocalLlmResult;
@@ -81,16 +83,32 @@ public class ChatbotQueryService {
                 request.getConversationId(), history.subList(skipped, history.size()));
         }
 
-        EvidenceRetrievalResult seed = chatContextService.retrieveEvidence(request);
+        EvidenceQueryContext queryContext = chatContextService.toQueryContext(request);
+        EvidenceRetrievalResult seed = chatContextService.retrieveEvidence(request, queryContext);
         ChatbotContext context = request.getContext();
         if (context != null) response.setIrCacheToken(context.getIssuedIrCacheToken());
+        request = withEffectiveFocus(request, queryContext);
         long collected = System.nanoTime();
-        HybridRetrievalResult retrieval = hybridRetriever.retrieve(request.getQuestion(),
-            chatContextService.toQueryContext(request), seed.getEvidenceItems(), seed.getMissingEvidence());
+        IrOverview overview = seed instanceof IrOverview summary ? summary : null;
+        IrServiceInventory inventory = seed instanceof IrServiceInventory snapshot ? snapshot : null;
+        HybridRetrievalResult retrieval = overview == null && inventory == null
+            ? hybridRetriever.retrieve(request.getQuestion(), queryContext,
+                seed.getEvidenceItems(), seed.getMissingEvidence())
+            : new HybridRetrievalResult(QuestionIntent.ARCHITECTURE_TOPOLOGY, RetrievalStrategy.STRUCTURED, List.of(),
+                seed.getEvidenceItems(), seed.getEvidenceItems().size(), List.of());
         List<EvidenceItem> ranked = retrieval.getRankedEvidence();
-        ContextBudgetResult budget = contextBudgeter.budget(ranked, retrieval.getMatchedEntities(),
-            retrieval.getIntent(), chatbotConfig.getContextBudgetMaxEvidenceItems(),
-            chatbotConfig.getContextBudgetMaxEvidenceChars());
+        // Direct answers use the full index and never compete for model context.
+        boolean count = HybridRetriever.isMicroserviceCountQuestion(request.getQuestion());
+        List<String> services = count ? uniqueMicroserviceNames(ranked) : List.of();
+        boolean owner = ROUTE_OWNER.matcher(request.getQuestion().trim()).matches() && ranked.size() == 1
+            && ranked.get(0).getArtifactType() == EvidenceArtifactType.ENDPOINT
+            && "ir-context-direct".equals(ranked.get(0).getConfidenceSource()) && hasValue(ranked.get(0).getServiceName());
+        boolean direct = overview != null || inventory != null || !services.isEmpty() || owner;
+        int itemLimit = chatbotConfig.getContextBudgetMaxEvidenceItems();
+        int charLimit = chatbotConfig.getContextBudgetMaxEvidenceChars();
+        ContextBudgetResult budget = direct
+            ? new ContextBudgetResult(ranked, ranked.size(), ranked.size(), false, Map.of(), itemLimit, charLimit)
+            : contextBudgeter.budget(ranked, retrieval.getMatchedEntities(), retrieval.getIntent(), itemLimit, charLimit);
         long rankedAt = System.nanoTime();
 
         PromptFitResult fit = null;
@@ -98,12 +116,19 @@ public class ChatbotQueryService {
         long inferenceMs = 0;
         long promptMs = 0;
         List<EvidenceItem> evidence = budget.getRetainedEvidence();
-        boolean count = HybridRetriever.isMicroserviceCountQuestion(request.getQuestion());
-        List<String> services = count ? uniqueMicroserviceNames(ranked) : List.of();
-        boolean owner = ROUTE_OWNER.matcher(request.getQuestion().trim()).matches() && ranked.size() == 1
-            && ranked.get(0).getArtifactType() == EvidenceArtifactType.ENDPOINT
-            && "ir-context-direct".equals(ranked.get(0).getConfidenceSource()) && hasValue(ranked.get(0).getServiceName());
-        if (!services.isEmpty()) {
+        if (inventory != null) {
+            response.setAnswer(inventory.answer());
+            if (!inventory.complete()) addFlagIfMissing(response, ChatbotFlag.PARTIAL);
+            // The citation covers the single name column used to build this deterministic answer.
+            // Never parse indexed names as model-produced citation markers.
+            response.setCitations(EvidenceCitationMapper.toCitations(evidence));
+            response.getCitations().get(0).setEvidenceLabel("E1");
+        } else if (overview != null) {
+            response.setAnswer(overview.answer());
+            if (overview.partial() || !overview.hasLinks()) addFlagIfMissing(response, ChatbotFlag.PARTIAL);
+            response = evidenceGuardrailService.enforcePostGeneration(request.getQuestion(), retrieval.getIntent(),
+                evidence, response, chatbotConfig.isStrictEvidenceOnly());
+        } else if (!services.isEmpty()) {
             // A whole-system count is independent of the model's budget and any selected service.
             evidence = ranked;
             response.setCitations(EvidenceCitationMapper.toCitations(ranked.stream().limit(ChatbotResponse.MAX_CITATIONS).toList()));
@@ -113,6 +138,7 @@ public class ChatbotQueryService {
             evidence = ranked;
             EvidenceItem route = ranked.get(0);
             response.setCitations(EvidenceCitationMapper.toCitations(evidence));
+            response.getCitations().get(0).setEvidenceLabel("E1");
             response.setAnswer(route.getServiceName() + " implements " + route.getHttpMethod() + " "
                 + route.getEndpointPath() + " in the active IR [E1].");
         } else {
@@ -144,11 +170,23 @@ public class ChatbotQueryService {
                 }
             }
         }
-        if (fit == null || fit.fits()) applyEvidenceDerivedConfidence(response, retrieval, evidence, owner);
+        if (fit == null || fit.fits()) applyEvidenceDerivedConfidence(response, retrieval, evidence,
+            owner || overview != null || inventory != null);
+        if (inventory != null && inventory.rechecked()) {
+            List<String> reasons = new ArrayList<>(response.getConfidenceReasons());
+            reasons.add("inventory_rechecked");
+            response.setConfidenceReasons(reasons);
+        }
         long total = elapsedMs(start, System.nanoTime());
         response.setProcessingTimeMs(total);
         var trace = new java.util.LinkedHashMap<>(buildTraceMetadata(
             requestId, retrieval, budget, response.getCitations().size(), fit));
+        trace.put("qaRevision", ChatbotHealthResponse.QA_REVISION);
+        trace.put("answerMode", inventory != null ? (inventory.countOnly() ? "SERVICE_COUNT" : "SERVICE_LIST")
+            : overview != null ? "IR_OVERVIEW" : owner ? "ROUTE_OWNER"
+            : !services.isEmpty() ? "SERVICE_COUNT" : generated != null ? "GENERATED" : "ABSTAINED");
+        if (overview != null) trace.put("overview", overview.coverage());
+        if (inventory != null) trace.put("inventory", inventory.coverage());
         trace.put("irCacheHit", context != null && context.isIrCacheHit());
         trace.put("modelInvoked", generated != null);
         trace.put("evidenceInPrompt", generated == null ? 0 : evidence.size());
@@ -166,6 +204,19 @@ public class ChatbotQueryService {
 
     private long elapsedMs(long start, long end) {
         return (end - start) / 1_000_000L;
+    }
+
+    // The selected service is a conversational default. A newer explicit subject in the
+    // same snapshot must also replace it in the prompt and leave the caller's context intact.
+    private ChatbotQueryRequest withEffectiveFocus(ChatbotQueryRequest request, EvidenceQueryContext query) {
+        ChatbotContext c = request.getContext();
+        EvidenceScope focus = query.getScope();
+        if (c == null || focus == null || (java.util.Objects.equals(c.getSelectedService(), focus.getServiceName())
+            && java.util.Objects.equals(c.getSelectedEndpoint(), focus.getEndpointPath()))) return request;
+        var effective = new ChatbotContext(c.getSystemName(), c.getIrId(), c.getIndexId(), c.getRunId(),
+            c.getCommitId(), focus.getServiceName(), focus.getEndpointPath(), c.getExpandedScope());
+        return new ChatbotQueryRequest(request.getQuestion(), effective, request.getConversationId(),
+            query.getConversationHistory());
     }
 
     private boolean requiresFullSet(HybridRetrievalResult result) {

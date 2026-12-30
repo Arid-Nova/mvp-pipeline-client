@@ -40,7 +40,7 @@ public class HybridRetriever {
         return question != null && DEPENDENCY_TERMS.matcher(ENDPOINT_PATTERN.matcher(question).replaceAll(" ")).find();
     }
 
-    private static final Pattern FOLLOW_UP_PRONOUN_PATTERN = Pattern.compile("\\b(it|that service|that endpoint|that one|them)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FOLLOW_UP_PRONOUN_PATTERN = Pattern.compile("\\b(it|its|that service|this service|that endpoint|that one|them|their)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern AGGREGATE_MICROSERVICE_PATTERN = Pattern.compile(
         "\\b(how many|count|number of|list|show)\\s+(micro\\s*services?|microservices?|services?)\\b",
         Pattern.CASE_INSENSITIVE
@@ -234,7 +234,7 @@ public class HybridRetriever {
             addIfValue(entities, methodPath.group(2));
         }
 
-        if (isFollowUpPronounQuestion(question)) {
+        if (entities.isEmpty() && isFollowUpPronounQuestion(question)) {
             for (String entity : citedEntitiesFromHistory(context)) {
                 addIfValue(entities, entity);
             }
@@ -248,7 +248,7 @@ public class HybridRetriever {
         return entities.stream().sorted().toList();
     }
 
-    private boolean isFollowUpPronounQuestion(String question) {
+    public static boolean isFollowUpPronounQuestion(String question) {
         if (question == null || question.isBlank()) {
             return false;
         }
@@ -260,7 +260,8 @@ public class HybridRetriever {
             return List.of();
         }
         Set<String> entities = new HashSet<>();
-        for (ChatbotMessage message : context.getConversationHistory()) {
+        for (int i = context.getConversationHistory().size() - 1; i >= 0; i--) {
+            ChatbotMessage message = context.getConversationHistory().get(i);
             if (message == null || message.getContent() == null) {
                 continue;
             }
@@ -271,12 +272,12 @@ public class HybridRetriever {
                 continue;
             }
             String line = content.substring(idx + marker.length()).split("\\n")[0].trim();
-            if (line.equalsIgnoreCase("none") || line.isBlank()) {
-                continue;
-            }
+            if (line.equalsIgnoreCase("none") || line.isBlank()) break;
             for (String token : line.split(",")) {
+                if (token.trim().startsWith("ir:") || token.trim().startsWith("workflow:")) continue;
                 addIfValue(entities, token);
             }
+            break;
         }
         return entities.stream().toList();
     }
@@ -286,7 +287,8 @@ public class HybridRetriever {
             return List.of();
         }
         Set<String> entities = new HashSet<>();
-        for (ChatbotMessage message : context.getConversationHistory()) {
+        for (int i = context.getConversationHistory().size() - 1; i >= 0; i--) {
+            ChatbotMessage message = context.getConversationHistory().get(i);
             if (message == null || message.getContent() == null) {
                 continue;
             }
@@ -305,6 +307,7 @@ public class HybridRetriever {
             while (endpointMatcher.find()) {
                 addIfValue(entities, endpointMatcher.group(1));
             }
+            break;
         }
         return entities.stream().toList();
     }

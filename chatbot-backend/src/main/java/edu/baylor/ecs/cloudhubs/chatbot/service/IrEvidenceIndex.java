@@ -2,6 +2,8 @@ package edu.baylor.ecs.cloudhubs.chatbot.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
+import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceQueryContext;
+import edu.baylor.ecs.cloudhubs.chatbot.retrieval.HybridRetriever;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -29,9 +31,14 @@ final class IrEvidenceIndex {
     private final String commit;
     private final Instant timestamp = Instant.now();
     private final List<Service> services;
+    private final List<String> inventoryNames;
     private final Map<String, List<Service>> byName;
     private final Map<String, List<Endpoint>> byRoute;
     private final IrDependencyIndex dependencies;
+    private final int entryCount;
+    private final int withHttp;
+    private final long handlers;
+    private final boolean incomplete;
     private final long estimatedBytes;
 
     IrEvidenceIndex(JsonNode root, String version) {
@@ -45,21 +52,35 @@ final class IrEvidenceIndex {
         // Weight includes allowances for records, lists, map entries, normalized keys and
         // UTF-16 strings. Shared controller fields are deliberately charged per endpoint.
         long weight = 1024L + textBytes(version, system, commit);
+        boolean malformed = false;
+        int total = 0;
         if (root != null && root.path("microservices").isArray()) {
+            total = root.path("microservices").size();
             for (JsonNode node : root.path("microservices")) {
                 String name = text(node, "name");
-                if (name == null) continue;
+                if (name == null || !node.path("name").isTextual()) {
+                    malformed = true;
+                    continue;
+                }
                 JsonNode controllers = node.path("controllers");
+                if (!controllers.isArray()) malformed = true;
                 List<Endpoint> endpoints = new ArrayList<>();
                 if (controllers.isArray()) {
                     for (JsonNode controller : controllers) {
-                        if (!controller.path("methods").isArray()) continue;
+                        if (!controller.path("methods").isArray()) {
+                            malformed = true;
+                            continue;
+                        }
                         String owner = text(controller, "name");
                         String source = text(controller, "path");
                         for (JsonNode member : controller.path("methods")) {
                             String verb = text(member, "httpMethod");
                             String path = text(member, "url");
-                            if (verb == null || path == null) continue;
+                            if (verb == null || path == null || !member.path("httpMethod").isTextual()
+                                    || !member.path("url").isTextual()) {
+                                if (verb != null || path != null || "Endpoint".equals(text(member, "type"))) malformed = true;
+                                continue;
+                            }
                             Endpoint ep = new Endpoint(name, verb.toUpperCase(Locale.ROOT), path,
                                 owner, text(member, "name"), source);
                             endpoints.add(ep);
@@ -79,14 +100,73 @@ final class IrEvidenceIndex {
             }
         }
         this.services = List.copyOf(all);
+        // Inventory queries must see names from the entire IR, including components without routes.
+        this.inventoryNames = services.stream().map(Service::name).map(String::trim)
+            .filter(n -> n.chars().noneMatch(Character::isISOControl))
+            .distinct().sorted().toList();
         this.byName = freeze(names);
         this.byRoute = freeze(routes);
         this.dependencies = new IrDependencyIndex(root, byName, byRoute);
-        this.estimatedBytes = weight + dependencies.estimatedBytes();
+        this.entryCount = total;
+        this.incomplete = malformed || names.size() != total;
+        this.withHttp = (int) services.stream().filter(s -> !s.endpoints().isEmpty()).count();
+        this.handlers = services.stream().mapToLong(s -> s.endpoints().size()).sum();
+        this.estimatedBytes = weight + dependencies.estimatedBytes() + 16L * inventoryNames.size();
     }
 
     boolean isEmpty() { return services.isEmpty(); }
     long estimatedBytes() { return estimatedBytes; }
+
+    IrOverview overview() {
+        return new IrOverview(system, version, commit, timestamp, entryCount, services.size(),
+            withHttp, handlers, incomplete, dependencies);
+    }
+
+    IrServiceInventory inventory(IrServiceInventory.Request request) {
+        return new IrServiceInventory(this, request, inventoryNames, entryCount, version, commit, timestamp);
+    }
+
+    // Resolve against this IR only. No mutable focus or chat history is stored on the index.
+    void resolveFocus(EvidenceQueryContext context, String question) {
+        var scope = context.getScope();
+        if (scope == null || question == null || question.equals("refresh context evidence")) return;
+        Set<String> current = mentionedServices(question);
+        boolean followUp = HybridRetriever.isFollowUpPronounQuestion(question);
+        if (current.isEmpty() && followUp && context.getConversationHistory() != null) {
+            var messages = context.getConversationHistory();
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                var m = messages.get(i);
+                if (m == null || !"user".equalsIgnoreCase(m.getRole()) || m.getContent() == null) continue;
+                String previous = m.getContent().split("\nACTIVE_CONTEXT_ID:", 2)[0];
+                current = mentionedServices(previous);
+                if (current.size() != 1) current.clear();
+                break;
+            }
+        }
+        if (current.isEmpty()) return;
+        String newService = current.size() == 1 ? current.iterator().next() : null;
+        if (!java.util.Objects.equals(scope.getServiceName(), newService) || current.size() > 1) {
+            scope.setServiceName(newService);
+            scope.setEndpointPath(null);
+            // Resolve pronouns above before dropping unrelated summaries. The fresh evidence
+            // is the authority even if a previous assistant message named a different service.
+            context.setConversationHistory(List.of());
+        }
+    }
+
+    private Set<String> mentionedServices(String question) {
+        Set<String> result = new LinkedHashSet<>();
+        var tokens = NAME_TOKEN.matcher(question.replaceAll(HybridRetriever.ROUTE, " "));
+        while (tokens.find()) {
+            String token = tokens.group();
+            String value = key(token);
+            if (Set.of("service", "services", "microservice", "microservices").contains(value)) continue;
+            List<Service> matches = byName.get(value);
+            if (matches != null && matches.size() == 1) result.add(matches.get(0).name());
+            else if (value.matches(".*[-_]service|service[-_].+|[\\w-]+service")) result.add(token);
+        }
+        return result;
+    }
 
     List<EvidenceItem> lookup(String question, List<String> entities, String selectedService,
                               boolean includeEndpoints, boolean count, boolean dependency, int limit) {

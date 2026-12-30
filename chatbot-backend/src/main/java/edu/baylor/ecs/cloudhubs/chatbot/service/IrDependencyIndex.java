@@ -6,6 +6,7 @@ import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -19,6 +20,10 @@ import java.util.regex.Pattern;
 final class IrDependencyIndex {
     private record Pair(String source, String target) {}
     private record Edge(Pair pair, String location, String basis) {}
+    record Caller(String name, String location, String basis) {}
+    record Example(String target, int callers, List<Caller> examples) {}
+    private final Example example;
+    private final int pairCount;
     private static final Pattern RELATIVE_PATH = Pattern.compile("/(?!/)(?:[a-zA-Z0-9_./~-]|\\{[a-zA-Z0-9_?,-]+\\})*+");
     private static final Set<String> VERBS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
     private final Map<String, List<Edge>> byService;
@@ -45,6 +50,7 @@ final class IrDependencyIndex {
                     JsonNode components = node.path(section);
                     if (!components.isArray()) continue;
                     for (int c = 0; c < components.size(); c++) {
+                        if (testComponent(components.get(c))) continue;
                         JsonNode methods = components.get(c).path("methods");
                         if (!methods.isArray()) continue;
                         for (int m = 0; m < methods.size(); m++) {
@@ -75,10 +81,36 @@ final class IrDependencyIndex {
         }
         incident.replaceAll((name, list) -> List.copyOf(list));
         this.byService = Map.copyOf(incident);
-        this.estimatedBytes = bytes;
+        this.pairCount = edges.size();
+        this.example = sharedTarget(edges);
+        this.estimatedBytes = bytes + 512;
     }
 
     long estimatedBytes() { return estimatedBytes; }
+    int pairCount() { return pairCount; }
+    Example example() { return example; }
+
+    private static boolean testComponent(JsonNode component) {
+        String file = text(component, "path");
+        String name = text(component, "name");
+        if (file != null && ("/" + file.replace('\\', '/')).matches(
+            "(?i).*/(?:test|tests|__tests__|src/it)/.*|.*\\.(?:test|spec)\\.[a-z]+")) return true;
+        return name != null && name.matches(".*(?:Test|Tests|TestCase|Spec)(?:\\.[a-z]+)?$");
+    }
+
+    // Pick a shared dependency deterministically, independent of file traversal order.
+    private static Example sharedTarget(Map<Pair, Edge> edges) {
+        if (edges.isEmpty()) return null;
+        Map<String, Integer> inbound = new HashMap<>();
+        for (Pair pair : edges.keySet()) inbound.merge(pair.target(), 1, Integer::sum);
+        Comparator<String> shortName = Comparator.comparingInt(String::length).thenComparing(String::compareTo);
+        String target = inbound.keySet().stream()
+            .min(Comparator.<String>comparingInt(inbound::get).reversed().thenComparing(shortName)).orElseThrow();
+        List<Caller> examples = edges.values().stream().filter(e -> target.equals(e.pair.target))
+            .sorted(Comparator.comparing(e -> e.pair.source, shortName)).limit(2)
+            .map(e -> new Caller(e.pair.source, e.location, e.basis)).toList();
+        return new Example(target, inbound.get(target), examples);
+    }
 
     private static String resolve(JsonNode call, Map<String, List<IrEvidenceIndex.Endpoint>> routes) {
         String kind = text(call.path("metadata"), "target");

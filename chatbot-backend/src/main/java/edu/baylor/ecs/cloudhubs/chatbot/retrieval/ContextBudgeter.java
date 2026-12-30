@@ -221,7 +221,7 @@ public class ContextBudgeter {
     private int estimateChars(EvidenceItem item) {
         // Estimate the prompt representation, not the source object. The prompt renderer emits
         // these fields and a fixed record wrapper; it does not serialize structuredPayload.
-        return 138
+        return 72
             + promptValueLength(item.getArtifactTypeValue())
             + promptValueLength(item.getLocationHint())
             + promptValueLength(item.getEntityName())
@@ -232,7 +232,7 @@ public class ContextBudgeter {
     }
 
     private int promptValueLength(String value) {
-        return value == null || value.isBlank() ? 3 : value.length();
+        return value == null || value.isBlank() ? 0 : value.length();
     }
 
     private String extractAntiPatternMarkers(EvidenceItem item) {

@@ -77,7 +77,18 @@ public class ConfidenceService {
         if (providerUnavailable) reasons.add("provider_unavailable");
         if (stale) reasons.add("stale_context");
         if (citationValidationFailed) reasons.add("citation_validation_failed");
-        if (safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection)) reasons.add("selected_excerpts");
+        boolean overview = directLookup && !safeEvidence.isEmpty()
+            && safeEvidence.stream().allMatch(e -> "ir-overview".equals(e.getConfidenceSource()));
+        boolean inventory = directLookup && !safeEvidence.isEmpty()
+            && safeEvidence.stream().allMatch(e -> e.getArtifactType() == EvidenceArtifactType.IR
+                && "ir-service-inventory".equals(e.getConfidenceSource()));
+        boolean incomplete = safeEvidence.stream().anyMatch(EvidenceItem::isPartialProjection);
+        if (inventory) {
+            reasons.add(incomplete || partial ? "incomplete_service_inventory" : "complete_service_inventory");
+        } else if (overview) {
+            reasons.add(incomplete ? "incomplete_ir_inventory" : "full_ir_inventory");
+            if (safeEvidence.size() > 1) reasons.add("static_links");
+        } else if (incomplete) reasons.add("selected_excerpts");
 
         ConfidenceAssessment assessment = new ConfidenceAssessment();
         assessment.setReasons(new ArrayList<>(reasons));
@@ -91,14 +102,40 @@ public class ConfidenceService {
 
         if (citationValidationFailed || stale || truncated || providerUnavailable) {
             assessment.setConfidence(ChatbotConfidence.LOW);
-            assessment.setRationale("Evidence quality or citation validation concerns reduce confidence.");
+            assessment.setRationale(citationValidationFailed ? "At least one source reference could not be verified."
+                : truncated ? "Some relevant material did not fit in the model's input. The answer may omit details."
+                : stale ? "The selected results may be out of date." : "A required evidence source was unavailable.");
             return assessment;
         }
 
         // An exact IR lookup requires a citation to the matching record. A graph is unnecessary.
         Set<String> citedIds = new HashSet<>();
-        for (CitationItem c : safeCitations) if (c != null) citedIds.add(c.getArtifactId());
+        for (CitationItem c : safeCitations) {
+            if (c != null && !StringUtils.isBlank(c.getArtifactId())) citedIds.add(c.getArtifactId());
+        }
         List<EvidenceItem> cited = safeEvidence.stream().filter(e -> citedIds.contains(e.getArtifactId())).toList();
+        if (inventory) {
+            boolean supported = cited.size() == safeEvidence.size();
+            if (!supported) {
+                reasons.add("citation_validation_failed");
+                assessment.setReasons(new ArrayList<>(reasons));
+            }
+            boolean verified = supported && !incomplete && flagSet.isEmpty();
+            assessment.setConfidence(verified ? ChatbotConfidence.HIGH : ChatbotConfidence.LOW);
+            assessment.setRationale(!supported ? "The inventory lacks a matching source reference."
+                : verified ? "The service names and total come directly from the complete list in the selected snapshot."
+                : "Missing, invalid or duplicate service entries prevent a complete inventory from being verified.");
+            return assessment;
+        }
+        if (overview) {
+            boolean supported = cited.size() == safeEvidence.size();
+            assessment.setConfidence(!supported || incomplete ? ChatbotConfidence.LOW : ChatbotConfidence.MEDIUM);
+            assessment.setRationale(!supported ? "Part of this summary lacks a matching source."
+                : incomplete ? "Some component names or route details were missing or ambiguous in the snapshot."
+                : safeEvidence.size() == 1 ? "The counts cover the whole snapshot. It doesn't establish how the components connect."
+                : "The counts cover the whole snapshot. The connections come from the code and may differ from live traffic.");
+            return assessment;
+        }
         boolean exactDirect = cited.stream().anyMatch(e -> "ir-context-direct".equals(e.getConfidenceSource())
             && ((intent == QuestionIntent.ENDPOINT_LOOKUP && e.getArtifactType() == EvidenceArtifactType.ENDPOINT)
                 || (intent == QuestionIntent.SERVICE_LOOKUP && e.getArtifactType() == EvidenceArtifactType.IR))

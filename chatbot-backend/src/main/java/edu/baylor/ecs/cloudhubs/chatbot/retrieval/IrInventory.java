@@ -2,10 +2,9 @@ package edu.baylor.ecs.cloudhubs.chatbot.retrieval;
 
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceArtifactType;
 import edu.baylor.ecs.cloudhubs.chatbot.model.EvidenceItem;
-
 import java.util.ArrayList;
-import java.util.Objects;
 import java.util.List;
+import java.util.Objects;
 
 /** Group a broad service inventory into citable batches, retaining each name and endpoint count. */
 final class IrInventory {

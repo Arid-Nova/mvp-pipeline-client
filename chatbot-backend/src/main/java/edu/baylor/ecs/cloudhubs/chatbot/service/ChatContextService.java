@@ -38,7 +38,8 @@ public class ChatContextService {
     }
 
     public List<EvidenceItem> collectEvidence(ChatbotQueryRequest request) {
-        return retrieveEvidence(request).getEvidenceItems();
+        EvidenceRetrievalResult result = retrieveEvidence(request);
+        return result instanceof IrServiceInventory inventory ? inventory.serviceRows() : result.getEvidenceItems();
     }
 
     public List<EvidenceItem> collectEvidence(ChatbotContext context) {
@@ -59,7 +60,10 @@ public class ChatContextService {
             return empty;
         }
 
-        EvidenceQueryContext queryContext = toQueryContext(request);
+        return retrieveEvidence(request, toQueryContext(request));
+    }
+
+    EvidenceRetrievalResult retrieveEvidence(ChatbotQueryRequest request, EvidenceQueryContext queryContext) {
         if (!queryContext.isExpandedScopeAllowed()
             && !hasAnyContextIdentifier(queryContext.getScope())
             && !hasInlineContext(request.getContext())) {
@@ -76,13 +80,20 @@ public class ChatContextService {
         List<MissingEvidence> missing = new ArrayList<>();
 
         boolean cardQuestion = !WorkflowQuestion.sources(request.getQuestion()).isEmpty();
+        boolean overview = IrOverview.requested(request.getQuestion(), request.getContext());
+        boolean inventory = IrServiceInventory.request(request.getQuestion(), request.getMessages()) != IrServiceInventory.Request.NONE;
         for (EvidenceContextProvider provider : providerRegistry.getProviders()) {
+            if (inventory && (provider instanceof GraphContextProvider
+                || provider instanceof ContextMetadataEvidenceContextProvider
+                || provider instanceof WorkflowResultEvidenceContextProvider)) continue;
+            if (overview && !(provider instanceof IrContextProvider)) continue;
             if (cardQuestion && (provider instanceof GraphContextProvider || provider instanceof ContextMetadataEvidenceContextProvider)) continue;
             if (!provider.supports(queryContext, queryContext.getQuestion())) {
                 continue;
             }
             try {
                 EvidenceRetrievalResult providerResult = provider.collectEvidence(queryContext, queryContext.getQuestion());
+                if (providerResult instanceof IrOverview || providerResult instanceof IrServiceInventory) return providerResult;
                 if (providerResult == null) {
                     missing.add(new MissingEvidence(
                         EvidenceArtifactType.UNKNOWN,
