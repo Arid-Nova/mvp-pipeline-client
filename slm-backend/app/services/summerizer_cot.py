@@ -8,6 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 
 from ..core.config import settings
+from .llm_gateway import llm_gateway
 from ..models.schemas import PipelineSummaryResponse
 
 def minify_graph_payload(obj, depth=0):
@@ -80,33 +81,7 @@ def minify_graph_payload(obj, depth=0):
     
 class CoTSummarizerService:
     def __init__(self):
-        if settings.use_external_slm:
-            azure_kwargs = {
-                "azure_endpoint": settings.external_api_base,
-                "api_key": settings.external_api_key,
-                "azure_deployment": settings.external_model_name,
-                "api_version": settings.external_model_api_version,
-                "max_retries": 5, 
-                "model_kwargs": {"response_format": {"type": "json_object"}}
-            }
-            
-            model_name_lower = settings.external_model_name.lower()
-            if "gpt-5" in model_name_lower or "o1" in model_name_lower:
-                azure_kwargs["temperature"] = 1
-            else:
-                azure_kwargs["temperature"] = settings.temperature
-                
-            self.llm = AzureChatOpenAI(**azure_kwargs)
-            self.semaphore = asyncio.Semaphore(settings.semaphores)
-        else:
-            self.llm = ChatOllama(
-                base_url=settings.ollama_base_url,
-                model=settings.model_name,
-                temperature=settings.temperature,
-                format="json"
-            )
-            self.semaphore = asyncio.Semaphore(5)
-        
+        self.llm = llm_gateway.llm
         self.pipeline_parser = JsonOutputParser(pydantic_object=PipelineSummaryResponse)
         
         # Phase 1: Node based summarizing
@@ -136,53 +111,23 @@ class CoTSummarizerService:
 
     async def _summarize_single_node(self, node: dict) -> dict:
         minified_node = minify_graph_payload(node)
-        
-        max_attempts = 6
-        base_wait_time = 5 
-
-        async with self.semaphore:
-            for attempt in range(max_attempts):
-                try:
-                    result = await self.node_chain.ainvoke({
-                        "node_data": json.dumps(minified_node)
-                    })
-                    
-                    summary_text = result.get("summary", "No insights extracted.")
-                    
-                    return {
-                        "type": node.get("type"),
-                        "summary": summary_text
-                    }
-                    
-                except Exception as e:
-                    error_msg = str(e).lower()
-                    if "429" in error_msg or "rate_limit" in error_msg or "too_many_requests" in error_msg:
-                        if attempt == max_attempts - 1:
-                            print(f"Failed to summarize node {node.get('id')} after {max_attempts} attempts.")
-                            raise e 
-                        
-                        # Exponential backoff with jitter to avoid thundering herd 
-                        base_wait = base_wait_time * (2 ** attempt)
-                        jitter = random.uniform(0.5, 3.5) 
-                        wait_time = base_wait + jitter
-
-                        print(f"[Rate Limit Hit] Waiting {wait_time} seconds before attempt {attempt + 2}...")
-                        await asyncio.sleep(wait_time)
-                    else:
-                        raise e
+        result = await llm_gateway.run_with_retry(
+            lambda: self.node_chain.ainvoke({"node_data": json.dumps(minified_node)})
+        )
+        return {
+            "type": node.get("type"),
+            "summary": result.get("summary", "No insights extracted."),
+        }
 
     async def summarize(self, nodes: list, connections: list) -> list:
-        # Phase 1: Map with pacing
-        tasks = [self._summarize_single_node(node) for node in nodes]
-        summarized_nodes = await asyncio.gather(*tasks)
-
-        # Phase 2: Reduce
-        result = await self.pipeline_chain.ainvoke({
-            "nodes": json.dumps(summarized_nodes),
-            "connections": json.dumps(connections),
-            "format_instructions": self.pipeline_parser.get_format_instructions()
-        })
-        
+        summarized_nodes = await asyncio.gather(*(self._summarize_single_node(n) for n in nodes))
+        result = await llm_gateway.run_with_retry(
+            lambda: self.pipeline_chain.ainvoke({
+                "nodes": json.dumps(summarized_nodes),
+                "connections": json.dumps(connections),
+                "format_instructions": self.pipeline_parser.get_format_instructions(),
+            })
+        )
         return result.get("steps", [])
 
 summarizer_service = CoTSummarizerService()

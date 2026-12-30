@@ -12,3 +12,16 @@ class PipelineSummaryRequest(BaseModel):
 
 class PipelineSummaryResponse(BaseModel):
     steps: List[SummaryStep] = Field(..., description="The stepped summary of the non-linear pipeline execution.")
+
+class JsonInferenceRequest(BaseModel):
+    system_prompt: str = Field(..., description="System instructions for the model.")
+    user_payload: Any = Field(..., description="JSON object or text prompt for the user turn.")
+    json_schema: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional JSON Schema enforced natively when running on Ollama."
+    )
+
+class JsonInferenceResponse(BaseModel):
+    data: Dict[str, Any]
+    model: str
+    provider: str

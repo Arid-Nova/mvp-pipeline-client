@@ -316,6 +316,38 @@ def _format_parameter_details(title: str, items: Any) -> str:
     lines.append("")
     return "\n".join(lines) + "\n"
 
+def _format_hybrid_enrichment(s: Dict[str, Any]) -> str:
+    enrichment = s.get("hybrid_enrichment") or {}
+    lines: List[str] = []
+
+    fixtures = enrichment.get("fixtures") or {}
+    if fixtures:
+        lines.append("SYNTHESIZED TEST FIXTURES & PRECONDITIONS (validated against IR schema):")
+        if fixtures.get("path_params"):
+            lines.append(f"- Suggested path_params: {json.dumps(fixtures['path_params'], sort_keys=True)}")
+        if fixtures.get("query_params"):
+            lines.append(f"- Suggested query_params: {json.dumps(fixtures['query_params'], sort_keys=True)}")
+        if fixtures.get("request_body") is not None:
+            lines.append(f"- Suggested request_body: {json.dumps(fixtures['request_body'], sort_keys=True)}")
+        for pre in fixtures.get("setup_preconditions") or []:
+            lines.append(f"- Precondition: {pre}")
+        lines.append("")
+
+    proposals = enrichment.get("adversarial_proposals") or []
+    if proposals:
+        lines.append(
+            "ADDITIONAL ADVERSARIAL HYPOTHESES (LLM-proposed — mark as separate exploratory "
+            "tests; do NOT override deterministic RBAC status assertions):"
+        )
+        for p in proposals:
+            lines.append(
+                f"- [{p.get('attack_vector')}] {p.get('title')} (role={p.get('target_role')}): "
+                f"{p.get('description')} | Security property: {p.get('expected_security_property')}"
+            )
+        lines.append("")
+
+    return "\n".join(lines) + ("\n" if lines else "")
+
 def __base_input_format(inconsistency: bool = False) -> str:
     if inconsistency:
         return (
@@ -575,12 +607,13 @@ def build_prompt_for_scenario(s: Dict[str, Any], language: str = "java") -> str:
             f"to design meaningful {test_word}.\n"
         )
     
+    prompt += _format_hybrid_enrichment(s)
     prompt += body
 
-    s['_id'] = str(s['_id'])
+    sanitized = {k: v for k, v in s.items() if k != "_id"}
     prompt += (
         "INPUT DATA JSON:\n"
-        f"{json.dumps(s)}"
+        f"{json.dumps(sanitized, sort_keys=True, default=str)}"
     )
 
     return prompt

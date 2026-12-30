@@ -1,5 +1,11 @@
 from fastapi import APIRouter, HTTPException
-from ..models.schemas import PipelineSummaryRequest, PipelineSummaryResponse
+from ..models.schemas import (
+    JsonInferenceRequest,
+    JsonInferenceResponse,
+    PipelineSummaryRequest,
+    PipelineSummaryResponse,
+)
+from ..services.llm_gateway import llm_gateway
 from ..services.summerizer_cot import summarizer_service
 import traceback
 
@@ -34,3 +40,23 @@ async def create_summary(request: Request):
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/infer/json", response_model=JsonInferenceResponse,
+             responses={500: {"description": "Internal server error"}})
+async def infer_json(payload: JsonInferenceRequest):
+    try:
+        data = await llm_gateway.complete_json(
+            system_prompt=payload.system_prompt,
+            user_payload=payload.user_payload,
+            json_schema=payload.json_schema,
+        )
+        return JsonInferenceResponse(
+            data=data,
+            model=llm_gateway.model_name,
+            provider=llm_gateway.provider,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=f"Model returned invalid JSON: {exc}")
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))

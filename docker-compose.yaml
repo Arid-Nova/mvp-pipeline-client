@@ -227,6 +227,14 @@ services:
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-1}
       - OPENAI_API_MODEL=${OPENAI_API_MODEL:-gpt-5-mini}
+      - LLM_CONCURRENCY=${LLM_CONCURRENCY:-2}
+      - SCENARIO_DEFAULT_MODE=${SCENARIO_DEFAULT_MODE:-hybrid_local}
+      - SLM_PROVIDER=${SLM_PROVIDER:-slm-backend}
+      - SLM_BACKEND_URL=${SLM_BACKEND_URL:-http://slm-backend:8071}
+      - SLM_BACKEND_GENERATE_PATH=${SLM_BACKEND_GENERATE_PATH:-/infer/json}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2}
+      - SLM_CONCURRENCY=${SLM_CONCURRENCY:-2}
     networks:
       - app_network
     restart: always
