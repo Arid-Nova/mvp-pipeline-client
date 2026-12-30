@@ -39,7 +39,7 @@ class SLMGateway:
                 "api_key": settings.external_api_key,
                 "azure_deployment": settings.external_model_name,
                 "api_version": settings.external_model_api_version,
-                "max_retries": 5,
+                "max_retries": 2, #max 2 retries for rate limit errors 
                 "model_kwargs": {"response_format": {"type": "json_object"}},
             }
             model_lower = settings.external_model_name.lower()
@@ -59,21 +59,24 @@ class SLMGateway:
             self.provider = "ollama"
             self.model_name = settings.model_name
 
-        # Respect settings.semaphores across both local Ollama and Azure
         self.semaphore = asyncio.Semaphore(settings.semaphores)
+        self.call_timeout_s = settings.call_timeout_s
 
-    async def run_with_retry(self, coro_factory, max_attempts: int = 6, base_wait_time: int = 5):
+    async def run_with_retry(self, coro_factory, max_attempts: int = 3, base_wait_time: int = 2):
         async with self.semaphore:
             for attempt in range(max_attempts):
                 try:
-                    return await coro_factory()
+                    return await asyncio.wait_for(coro_factory(), timeout=self.call_timeout_s)
+                except asyncio.TimeoutError:
+                    if attempt == max_attempts - 1:
+                        raise TimeoutError(f"SLM call timed out after {self.call_timeout_s}s")
                 except Exception as exc:
                     err = str(exc).lower()
                     is_rate_limit = any(k in err for k in ("429", "rate_limit", "too_many_requests"))
                     if not is_rate_limit or attempt == max_attempts - 1:
                         raise
-                    wait_time = base_wait_time * (2 ** attempt) + random.uniform(0.5, 3.5)
-                    print(f"[SLMGateway Rate Limit] Waiting {wait_time:.1f}s before retry {attempt + 2}...")
+                    wait_time = base_wait_time * (2 ** attempt) + random.uniform(0.5, 2.0)
+                    print(f"[SLMGateway Rate Limit] Waiting {wait_time:.1f}s before retry {attempt + 2}...", flush=True)
                     await asyncio.sleep(wait_time)
 
     async def complete_json(
@@ -92,19 +95,22 @@ class SLMGateway:
             HumanMessage(content=user_content),
         ]
 
+        # Open-ended dict fields (additionalProperties) can stall Ollama's grammar sampler;
+        # use native schema enforcement only for flat/closed schemas.
+        use_native_schema = bool(
+            self.provider == "ollama"
+            and json_schema
+            and "additionalProperties" not in json.dumps(json_schema)
+        )
+
         async def _invoke():
-            # Enforce exact JSON Schema natively when running on Ollama
-            if self.provider == "ollama" and json_schema:
+            if use_native_schema:
                 try:
-                    structured = self.llm.with_structured_output(
-                        schema=json_schema,
-                        method="json_schema",
-                    )
+                    structured = self.llm.with_structured_output(schema=json_schema, method="json_schema")
                     result = await structured.ainvoke(messages)
                     if isinstance(result, dict):
                         return result
                 except TypeError:
-                    # Fallback for older langchain-ollama releases without method="json_schema"
                     pass
 
             response = await self.llm.ainvoke(messages)

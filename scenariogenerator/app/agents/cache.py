@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from pymongo import MongoClient
 
 
@@ -13,7 +13,7 @@ def stable_hash(payload: Any) -> str:
 
 
 class AgentOutputCache:
-    """Content-addressed MongoDB cache for agent outputs; degrades to no-op on DB errors."""
+    """Content-addressed MongoDB cache with bulk preload and incremental writes."""
 
     def __init__(self, collection_name: str = "scenario_agent_cache"):
         self._collection = None
@@ -35,7 +35,7 @@ class AgentOutputCache:
             self._collection = client[db_name][collection_name]
             self._collection.create_index("cache_key", unique=True)
         except Exception as exc:
-            print(f"[AgentOutputCache] MongoDB cache unavailable, continuing without cache: {exc}")
+            print(f"[AgentOutputCache] MongoDB cache unavailable, continuing without cache: {exc}", flush=True)
             self._collection = None
 
     @staticmethod
@@ -46,6 +46,31 @@ class AgentOutputCache:
             "model": model_id,
             "prompt_version": prompt_version,
         })
+
+    async def get_many(self, cache_keys: Iterable[str], chunk_size: int = 500) -> Dict[str, Dict[str, Any]]:
+        if self._collection is None:
+            return {}
+        unique_keys: List[str] = list(dict.fromkeys(k for k in cache_keys if k))
+        if not unique_keys:
+            return {}
+
+        def _query() -> Dict[str, Dict[str, Any]]:
+            found: Dict[str, Dict[str, Any]] = {}
+            for i in range(0, len(unique_keys), chunk_size):
+                batch = unique_keys[i : i + chunk_size]
+                cursor = self._collection.find(
+                    {"cache_key": {"$in": batch}},
+                    {"_id": 0, "cache_key": 1, "output": 1},
+                )
+                for doc in cursor:
+                    if "cache_key" in doc and "output" in doc:
+                        found[doc["cache_key"]] = doc["output"]
+            return found
+
+        try:
+            return await asyncio.to_thread(_query)
+        except Exception:
+            return {}
 
     async def get(self, cache_key: str) -> Optional[Dict[str, Any]]:
         if self._collection is None:

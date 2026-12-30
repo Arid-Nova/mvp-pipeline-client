@@ -51,3 +51,9 @@ class AdversarialProposal(BaseModel):
 class AdversarialAgentOutput(BaseModel):
     """Agent 4 output: bounded list of non-matrix adversarial proposals."""
     proposals: List[AdversarialProposal] = Field(default_factory=list)
+
+
+class CombinedEnrichmentOutput(BaseModel):
+    """Merging Agent 2 + Agent 3 output for a single SLM pass."""
+    semantic: SemanticEnrichmentOutput
+    fixtures: Optional[FixtureSynthesisOutput] = None

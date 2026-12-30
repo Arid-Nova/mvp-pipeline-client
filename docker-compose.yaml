@@ -235,6 +235,10 @@ services:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2}
       - SLM_CONCURRENCY=${SLM_CONCURRENCY:-2}
+      - SLM_TIMEOUT_SECONDS=${SLM_TIMEOUT_SECONDS:-50}
+      - SLM_TOTAL_BUDGET_SECONDS=${SLM_TOTAL_BUDGET_SECONDS:-180}
+      - SLM_MAX_CONSECUTIVE_FAILURES=${SLM_MAX_CONSECUTIVE_FAILURES:-3}
+      - SLM_MAX_COLD_SCENARIOS=${SLM_MAX_COLD_SCENARIOS:-0}
     networks:
       - app_network
     restart: always
@@ -499,6 +503,8 @@ services:
     container_name: cloudhub_slmbackend
     ports:
       - "8071:8071"
+    environment:
+      - CALL_TIMEOUT_S=${SLM_CALL_TIMEOUT_S:-45}
     networks:
       - app_network
     restart: always

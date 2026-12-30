@@ -36,7 +36,7 @@ class SLMClient:
         self.slm_backend_path = os.getenv("SLM_BACKEND_GENERATE_PATH", "/infer/json")
         self.ollama_url = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/")
         self.model = os.getenv("OLLAMA_MODEL", "llama3.2")
-        self.timeout = float(os.getenv("SLM_TIMEOUT_SECONDS", "90"))
+        self.timeout = float(os.getenv("SLM_TIMEOUT_SECONDS", "50"))
         self._semaphore = asyncio.Semaphore(int(os.getenv("SLM_CONCURRENCY", "2")))
 
     async def is_available(self) -> bool:

@@ -160,3 +160,31 @@ def _collect_known_param_names(scenario: Dict[str, Any]) -> set[str]:
         if isinstance(field, dict) and field.get("name"):
             names.add(str(field["name"]))
     return names
+
+
+def validate_combined_output(
+    raw: Dict[str, Any], scenario: Dict[str, Any], expect_fixtures: bool = True
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], List[str]]:
+    notes: List[str] = []
+    if not isinstance(raw, dict):
+        return None, None, ["combined_agent_rejected: response was not a JSON object"]
+
+    raw_sem = raw.get("semantic") if isinstance(raw.get("semantic"), dict) else raw
+    raw_fix = None
+    if isinstance(raw.get("fixtures"), dict):
+        raw_fix = raw.get("fixtures")
+    elif any(
+        k in raw
+        for k in ("path_params", "query_params", "request_body", "setup_preconditions", "boundary_variants")
+    ):
+        raw_fix = raw
+
+    semantic_result, sem_notes = validate_semantic_output(raw_sem, scenario)
+    notes.extend(sem_notes)
+
+    fixture_result = None
+    if expect_fixtures and raw_fix is not None:
+        fixture_result, fix_notes = validate_fixture_output(raw_fix, scenario)
+        notes.extend(fix_notes)
+
+    return semantic_result, fixture_result, notes
