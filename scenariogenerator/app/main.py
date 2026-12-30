@@ -64,12 +64,11 @@ async def create_scenarios(request: GenerateScenariosRequest):
     global df_service, hybrid_orchestrator
 
     try:
-        result = scenario_generation_pipeline(request, df_service, hybrid_orchestrator)
+        result = await scenario_generation_pipeline(request, df_service, hybrid_orchestrator)
         return result
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Scenario generation failed: {str(e)}")
-    
 
 @router.post("/prompts/generate", responses=
              {404: {"description": "No valid scenarios found for provided IDs"},
