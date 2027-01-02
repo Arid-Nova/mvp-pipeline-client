@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..models.schemas import SummaryStep
 from .llm_gateway import llm_gateway
 
-SUMMARY_PROMPT_VERSION = "summary-v2-singlepass"
+SUMMARY_PROMPT_VERSION = "summary-v3-singlepass"
 SINGLE_PASS_CHAR_LIMIT = 6500
 CACHE_MAX_ENTRIES = 128
 
@@ -30,20 +30,23 @@ STAGE_LABELS = {
 }
 
 SINGLE_PASS_SYSTEM_PROMPT = (
-    "You are an expert Software Architect summarizing the findings of an automated microservice "
-    "architecture and security analysis. You are given a compact, topologically ordered fact sheet "
-    "and branch paths representing different aspects of the analyzed software system.\n"
-    "Produce 3 to 6 cohesive, step-by-step architectural insights covering all branches and key "
-    "quantitative findings (service/endpoint counts, policy violations, inconsistencies, drift, "
-    "change impact, or test coverage).\n"
-    "RULES:\n"
-    "- Speak directly about the analyzed software system. NEVER mention 'nodes', 'cards', "
-    "'pipelines', 'executions', or internal tool names.\n"
-    "- Cite exact numbers and concrete endpoint/service names from the input; never invent metrics.\n"
-    "- Set each step's 'branchNames' to a short list of relevant domain labels from the provided branch paths.\n"
+    "You are an expert Software Architect presenting factual findings from a microservice analysis.\n"
+    "You are given `executed_analyses`, `branch_paths`, and `findings` containing verified metrics.\n"
+    "Produce a clear, accurate step-by-step summary:\n"
+    "- Match step count to the scope: use 2 to 3 concise steps if only 1–2 analysis phases ran, "
+    "and 3 to 6 steps for broader multi-branch analyses. Do NOT pad with speculative filler.\n"
+    "- STRICT GROUNDING: Report ONLY what is supported by the provided metrics.\n"
+    "- SAMPLED LISTS ARE NOT MISSING DATA: If an input provides example/top services alongside a "
+    "larger total count (or a `samplingNote`), treat it strictly as a display sample—NEVER claim "
+    "the unlisted services are missing, lost, or inconsistent.\n"
+    "- SCOPE DISCIPLINE: Only discuss domains listed in `executed_analyses`. NEVER complain that "
+    "unrun analyses (such as test coverage, policy verification, or CI/CD checks) were not reported.\n"
+    "- STYLE: Write natural architectural prose directly about the analyzed software system. "
+    "NEVER quote raw JSON field names (like `microserviceCount`, `repoCount`, `serviceNames`) and "
+    "NEVER mention 'nodes', 'cards', 'pipelines', 'executions', or internal tools.\n"
     "- Return ONLY valid JSON matching:\n"
-    '{"steps": [{"title": "Short step title", "description": "2-4 concise sentences with concrete findings.", '
-    '"branchNames": ["Label 1", "Label 2"]}]}'
+    '{"steps": [{"title": "Short step title", "description": "2-4 factual sentences.", '
+    '"branchNames": ["Relevant domain phase label"]}]}'
 )
 
 BRANCH_MAP_SYSTEM_PROMPT = (
@@ -55,16 +58,18 @@ BRANCH_MAP_SYSTEM_PROMPT = (
 
 def _clamp_obj(obj: Any, depth: int = 0) -> Any:
     if depth > 4:
-        return "[omitted]"
+        return "[omitted for brevity]"
     if isinstance(obj, dict):
         return {k: _clamp_obj(v, depth + 1) for k, v in list(obj.items())[:20]}
     if isinstance(obj, list):
-        items = [_clamp_obj(x, depth + 1) for x in obj[:12]]
-        if len(obj) > 12:
-            items.append(f"... (+{len(obj) - 12} more)")
+        items = [_clamp_obj(x, depth + 1) for x in obj[:15]]
+        if len(obj) > 15:
+            items.append(
+                f"[... {len(obj) - 15} additional items omitted for display brevity; not missing]"
+            )
         return items
     if isinstance(obj, str):
-        return obj[:280] + "…" if len(obj) > 280 else obj
+        return obj[:320] + "…" if len(obj) > 320 else obj
     return obj
 
 
@@ -332,6 +337,7 @@ class CoTSummarizerService:
         compact_payload: Dict[str, Any] = {
             "system_name": system_name,
             "repositories": _clamp_obj(repositories) if repositories else None,
+            "executed_analyses": list(dict.fromkeys(n["stage"] for n in ordered_nodes)),
             "branch_paths": branch_paths,
             "findings": [
                 {"phase": n["stage"], "metrics": n["facts"]}

@@ -71,20 +71,8 @@ function extractNodeFacts(node: NodeData, hasCompletedComponentGen: boolean): Re
         case 'MULTI_REPO':
         case 'UPLOAD_IR': {
             const ir = data.payload?.irJson;
-            const microservices = Array.isArray(ir?.microservices) ? ir.microservices : [];
-            const endpointCount = microservices.reduce(
-                (acc: number, ms: any) => acc + (Array.isArray(ms?.endpoints) ? ms.endpoints.length : 0),
-                0
-            );
             const meta = Array.isArray(data.payload?.metadata) ? data.payload.metadata : [];
-            return {
-                systemName: data.payload?.systemName || ir?.name,
-                repoCount: meta.length || undefined,
-                languages: Array.from(new Set(meta.map((m: any) => m.language || 'java'))),
-                microserviceCount: microservices.length || countKeys(ir?.services),
-                serviceNames: microservices.slice(0, 12).map((ms: any) => ms?.name).filter(Boolean),
-                endpointCount: endpointCount || undefined,
-            };
+            return extractIrFacts(ir, data.payload?.systemName, meta);
         }
 
         case 'COMPONENT_GENERATE': {
@@ -366,4 +354,109 @@ export function distillPipelineForSummary(
         nodes: distilledNodes,
         connections: contracted,
     };
+}
+
+function extractIrFacts(ir: any, systemName?: string, meta: any[] = []): Record<string, unknown> {
+    const microservices: any[] = Array.isArray(ir?.microservices)
+        ? ir.microservices
+        : ir?.services && typeof ir.services === 'object'
+            ? Object.values(ir.services)
+            : [];
+
+    let totalEndpoints = 0;
+    let totalControllers = 0;
+    let totalEntities = 0;
+    let totalInternalCalls = 0;
+
+    const serviceStats: Array<{ name: string; endpoints: number; calls: number; entities: number }> = [];
+
+    for (const ms of microservices) {
+        const name = ms?.name || ms?.serviceName || ms?.id;
+        const controllers = Array.isArray(ms?.controllers) ? ms.controllers : [];
+        const directEndpoints = Array.isArray(ms?.endpoints)
+            ? ms.endpoints.length
+            : countKeys(ms?.endpoints);
+        const controllerEndpoints = controllers.reduce((sum: number, c: any) => {
+            const methods = Array.isArray(c?.methods)
+                ? c.methods.length
+                : Array.isArray(c?.endpoints)
+                    ? c.endpoints.length
+                    : 0;
+            return sum + methods;
+        }, 0);
+
+        const epCount = directEndpoints || controllerEndpoints;
+        const entCount = Array.isArray(ms?.entities)
+            ? ms.entities.length
+            : Array.isArray(ms?.models)
+                ? ms.models.length
+                : countKeys(ms?.entities);
+        const callCount = Array.isArray(ms?.restCalls)
+            ? ms.restCalls.length
+            : Array.isArray(ms?.calls)
+                ? ms.calls.length
+                : Array.isArray(ms?.dependencies)
+                    ? ms.dependencies.length
+                    : 0;
+
+        totalControllers += controllers.length;
+        totalEndpoints += epCount;
+        totalEntities += entCount;
+        totalInternalCalls += callCount;
+
+        if (name) {
+            serviceStats.push({ name, endpoints: epCount, calls: callCount, entities: entCount });
+        }
+    }
+
+    // Also check top-level call graph edges if present on the IR
+    const topLevelLinks =
+        (Array.isArray(ir?.connections) && ir.connections.length) ||
+        (Array.isArray(ir?.calls) && ir.calls.length) ||
+        (Array.isArray(ir?.communications) && ir.communications.length) ||
+        (Array.isArray(ir?.edges) && ir.edges.length) ||
+        0;
+
+    const sortedByActivity = [...serviceStats].sort(
+        (a, b) => (b.endpoints + b.calls) - (a.endpoints + a.calls)
+    );
+    const hasActivityMetrics = sortedByActivity.some((s) => s.endpoints > 0 || s.calls > 0);
+    const totalServices = microservices.length;
+
+    // Pick top hubs when metrics exist; otherwise take a small clearly-labeled representative sample
+    const representative = sortedByActivity.slice(0, 8);
+
+    const facts: Record<string, unknown> = {
+        system: systemName || ir?.name || 'Unknown System',
+        repositoryCount: meta.length || undefined,
+        languages: Array.from(new Set(meta.map((m: any) => m.language || 'java'))),
+        totalMicroservicesDiscovered: totalServices,
+        ...(totalControllers > 0 ? { totalControllers } : {}),
+        ...(totalEndpoints > 0 ? { totalEndpoints } : {}),
+        ...(totalEntities > 0 ? { totalEntities } : {}),
+        ...(totalInternalCalls || topLevelLinks
+            ? { totalInterServiceCalls: totalInternalCalls || topLevelLinks }
+            : {}),
+    };
+
+    if (totalServices > 0) {
+        if (hasActivityMetrics) {
+            facts.mostActiveServicesSample = representative.map((s) => ({
+                service: s.name,
+                endpoints: s.endpoints,
+                outboundCalls: s.calls,
+            }));
+        } else {
+            facts.exampleServiceNames = representative.map((s) => s.name);
+        }
+
+        if (totalServices > representative.length) {
+            facts.samplingNote =
+                `All ${totalServices} microservices were successfully discovered; ` +
+                `only ${representative.length} examples are listed here for brevity (the other ` +
+                `${totalServices - representative.length} are NOT missing).`;
+        }
+    }
+
+    return facts;
 }
