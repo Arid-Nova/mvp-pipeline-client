@@ -84,6 +84,7 @@ class SLMGateway:
         system_prompt: str,
         user_payload: Any,
         json_schema: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         user_content = (
             user_payload
@@ -94,6 +95,12 @@ class SLMGateway:
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_content),
         ]
+
+        model = (
+            self.llm.bind(num_predict=max_tokens)
+            if (self.provider == "ollama" and max_tokens)
+            else self.llm
+        )
 
         # Open-ended dict fields (additionalProperties) can stall Ollama's grammar sampler;
         # use native schema enforcement only for flat/closed schemas.
@@ -106,14 +113,14 @@ class SLMGateway:
         async def _invoke():
             if use_native_schema:
                 try:
-                    structured = self.llm.with_structured_output(schema=json_schema, method="json_schema")
+                    structured = model.with_structured_output(schema=json_schema, method="json_schema")
                     result = await structured.ainvoke(messages)
                     if isinstance(result, dict):
                         return result
                 except TypeError:
                     pass
 
-            response = await self.llm.ainvoke(messages)
+            response = await model.ainvoke(messages)
             content = response.content if isinstance(response.content, str) else json.dumps(response.content)
             return _extract_json_object(content)
 

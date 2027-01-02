@@ -9,6 +9,7 @@ from ..services.llm_gateway import llm_gateway
 from ..services.summerizer_cot import summarizer_service
 import traceback
 
+import time
 import gzip
 import json
 from fastapi import APIRouter, Request, HTTPException
@@ -16,9 +17,10 @@ from pydantic import ValidationError
 
 router = APIRouter()
 
-@router.post("/summaries", response_model=PipelineSummaryResponse, 
+@router.post("/summaries", response_model=PipelineSummaryResponse,
              responses={500: {"description": "Internal server error"}})
 async def create_summary(request: Request):
+    t0 = time.monotonic()
     try:
         raw_body = await request.body()
 
@@ -29,9 +31,20 @@ async def create_summary(request: Request):
 
         json_data = json.loads(decompressed_bytes)
         payload = PipelineSummaryRequest(**json_data)
-        result_steps = await summarizer_service.summarize(payload.nodes, payload.connections)
-        
-        return PipelineSummaryResponse(steps=result_steps)
+        result_steps, cached = await summarizer_service.summarize(
+            payload.nodes,
+            payload.connections,
+            distilled=payload.distilled,
+            system_name=payload.system_name,
+            repositories=payload.repositories,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        print(
+            f"[summaries] steps={len(result_steps)} cached={cached} "
+            f"distilled={payload.distilled} elapsed={elapsed_ms}ms",
+            flush=True,
+        )
+        return PipelineSummaryResponse(steps=result_steps, cached=cached, elapsed_ms=elapsed_ms)
 
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Payload could not be parsed as valid JSON.")
