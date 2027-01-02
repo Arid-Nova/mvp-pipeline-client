@@ -22,6 +22,7 @@ import { canonicalizeGithubUrl } from '../../utils/githubUrl';
 import { track, PipelineEvent } from '../../analytics/posthog';
 import { PIPELINE_TEMPLATES } from './configs/PipelineTemplates';
 import { RepositoryInput, VerificationInput } from '../../services/types';
+import { distillPipelineForSummary } from './summary/pipelineSummaryDistiller';
 import { CardType, SystemPayload, ComponentPayload, PipelinePayload, NodeData, Connection, ScenarioPayload} from './models';
 
 // Configuration and Constants
@@ -124,6 +125,8 @@ const PipelinePage: React.FC = () => {
     const [showSummaryModal, setShowSummaryModal] = useState(false);
     const [isSummarizing, setIsSummarizing] = useState(false);
     const [summarySteps, setSummarySteps] = useState<SummaryStep[]>([]);
+
+    const summaryCacheRef = useRef(new Map());
 
     // History States (Undo/Redo)
     const [history, setHistory] = useState<{nodes: NodeData[], connections: Connection[]}[]>([{ nodes: [], connections: [] }]);
@@ -1036,14 +1039,41 @@ const PipelinePage: React.FC = () => {
     const handleAcceptSummary = async () => {
         setShowSummaryPrompt(false);
         setShowSummaryModal(true);
-        setIsSummarizing(true);
-        
-        try {
-            const response = await summarizePipelineResults(nodes, connections);
-            setSummarySteps(response.steps);
-        } catch {
-            // console.error("Failed to generate pipeline summary:", error);
+
+        const liveNodes = nodesRef.current || nodes;
+        const distilled = distillPipelineForSummary(liveNodes, connections);
+
+        if (distilled.nodes.length === 0) {
+            setSummarySteps([]);
             setIsSummarizing(false);
+            return;
+        }
+
+        const cacheKey = JSON.stringify(distilled);
+        const cached = summaryCacheRef.current.get(cacheKey);
+        if (cached) {
+            setSummarySteps(cached);
+            setIsSummarizing(false);
+            return;
+        }
+
+        setSummarySteps([]);
+        setIsSummarizing(true);
+
+        try {
+            const response = await summarizePipelineResults(liveNodes, connections, distilled);
+            const steps: SummaryStep[] = response?.steps || [];
+            setSummarySteps(steps);
+            if (steps.length > 0) {
+                summaryCacheRef.current.set(cacheKey, steps);
+            }
+        } catch (error) {
+            console.error("Failed to generate pipeline summary:", error);
+            setNotification({
+                type: 'error',
+                message: 'Failed to generate pipeline summary.',
+                duration: 5000,
+            });
         } finally {
             setIsSummarizing(false);
         }

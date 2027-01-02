@@ -4,6 +4,7 @@ class Settings(BaseSettings):
     api_title: str = "SLM CoT Backend"
     api_version: str = "1.0.0"
     semaphores: int = 2
+    call_timeout_s: float = 45.0
     
     # Internal Ollama Config
     ollama_base_url: str = "http://cloudhub_ollama:11434"

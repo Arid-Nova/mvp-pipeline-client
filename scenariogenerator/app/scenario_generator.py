@@ -393,8 +393,8 @@ def detect_policy_inconsistency(pm: Dict[str, Any], call_chain: List[Dict[str, A
                                 "details": {
                                     "upstream_endpoint": entry_point.get("endpoint_id"),
                                     "downstream_endpoint": downstream.get("endpoint_id"),
-                                    "entry_required_roles": list(entry_roles),
-                                    "downstream_required_roles": list(downstream_roles),
+                                    "entry_required_roles": sorted(entry_roles),
+                                    "downstream_required_roles": sorted(downstream_roles),
                                     "reason": f"{role} can access downstream but is blocked at entry point"
                                 }
                             })
@@ -532,7 +532,7 @@ def generate_scenarios(av: Dict[str, Any]) -> List[Dict[str, Any]]:
             
             # Policy inconsistencies
             "policy_inconsistencies": inconsistencies,
-            "policy_inconsistency_roles": list({i["role"] for i in inconsistencies}),
+            "policy_inconsistency_roles": sorted({i["role"] for i in inconsistencies}),
             "expected_outcome": (
                 "Detect and explain inconsistency in downstream authorization policies"
                 if inconsistencies and scenario_type == "DownstreamPolicyConsistency"

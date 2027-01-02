@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .core.config import settings
 from .api.endpoints import router as api_router
+from .services.llm_gateway import llm_gateway
 
 app = FastAPI(
     title=settings.api_title,
@@ -25,7 +26,13 @@ app.include_router(api_router)
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "slm-backend", "description": "SLM Backend is running."}
+    return {
+        "status": "ok",
+        "service": "slm-backend",
+        "description": "SLM Backend is running.",
+        "provider": llm_gateway.provider,
+        "model": llm_gateway.model_name,
+    }
 
 # if __name__ == "__main__":
 #     import uvicorn

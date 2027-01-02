@@ -16,23 +16,26 @@ from .models.generatescenarios import GenerateScenariosRequest
 
 from .prompt_generator import generate_prompts
 
+from .agents.orchestrator import HybridScenarioOrchestrator
+
 df_service = None
 insight_gen = None
+hybrid_orchestrator = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global df_service
-    global insight_gen
+    global df_service, insight_gen, hybrid_orchestrator
     if os.getenv("ARIDNOVA_ANALYSIS_MODE") == "javascript-only":
         yield
         return
-    
+
     try:
         df_service = DataService()
+        hybrid_orchestrator = HybridScenarioOrchestrator()
     except Exception as e:
         print(f"CRITICAL ERROR during startup: {e}")
 
-    yield 
+    yield
 
 app = FastAPI(title="AI Test Generator API", lifespan=lifespan)
 from .javascript_api import router as javascript_router
@@ -58,15 +61,14 @@ analysis_router = APIRouter(prefix="/analysis")
              {500: {"description": "Scenario generation failed"}})
 async def create_scenarios(request: GenerateScenariosRequest):
     """Generate and enrich LLM-ready authorization scenarios."""
-    global df_service
+    global df_service, hybrid_orchestrator
 
     try:
-        result = scenario_generation_pipeline(request, df_service)
+        result = await scenario_generation_pipeline(request, df_service, hybrid_orchestrator)
         return result
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Scenario generation failed: {str(e)}")
-
 
 @router.post("/prompts/generate", responses=
              {404: {"description": "No valid scenarios found for provided IDs"},

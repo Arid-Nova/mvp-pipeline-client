@@ -17,6 +17,10 @@ import {
 import { PromptItem, NodeData, Connection } from '../components/pipeline/models';
 import { decompressPayload, decompressGzipResponse } from '../utils/decompress';
 import { compressData } from '../utils/compress'
+import {
+    distillPipelineForSummary,
+    type DistilledSummaryPayload,
+} from '../components/pipeline/summary/pipelineSummaryDistiller';
 
 export const postJavaScriptStage = async (service: string, path: string, body: any, signal?: AbortSignal) => {
     const clients: Record<string, typeof VERIFY_API> = { 
@@ -757,21 +761,31 @@ export const endUserSession = (sessionId: string) => {
 }
 
 // Chain-of-Thought Summarizer
-export const summarizePipelineResults = async (nodes: NodeData[], connections: Connection[]) => {
+export const summarizePipelineResults = async (
+    nodes: NodeData[],
+    connections: Connection[],
+    preDistilled?: DistilledSummaryPayload
+) => {
     try {
-        const rawPayload = {
-            nodes: nodes,
-            connections: connections
-        };
+        const payload = preDistilled ?? distillPipelineForSummary(nodes, connections);
+        const serialized = JSON.stringify(payload);
 
-        const compressedBlob = await compressData(rawPayload);
+        // Skipping gzip for small distilled payloads
+        if (serialized.length < 16384) {
+            const response = await SLMBACKEND_API.post('/summaries', payload, {
+                headers: { 'Content-Type': 'application/json' },
+            });
+            return response.data;
+        }
+
+        const compressedBlob = await compressData(payload);
         const arrayBuffer = await compressedBlob.arrayBuffer();
 
         const response = await SLMBACKEND_API.post('/summaries', arrayBuffer, {
             headers: {
                 'Content-Type': 'application/json',
-                'Content-Encoding': 'gzip' 
-            }
+                'Content-Encoding': 'gzip',
+            },
         });
 
         return response.data;
