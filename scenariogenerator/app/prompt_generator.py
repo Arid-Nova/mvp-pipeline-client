@@ -87,6 +87,12 @@ def _base_prompt_header(language: str) -> str:
             "for a microservice system which makes REST calls to downstream services.\n\n "
         )
 
+# Apps reject a bad token with different statuses, so a check for exactly 401 fails on some of them.
+INVALID_TOKEN_EXPECTATION = (
+    "expect any one of 401, 400, 403, 500, 502 or 503. "
+    "Assert that the status is in that list. Never accept only 401"
+)
+
 def _get_rules(inconsistency: bool = False) -> str:
     if inconsistency:
         return (
@@ -102,7 +108,7 @@ def _get_rules(inconsistency: bool = False) -> str:
             "5. For ANONYMOUS tests, DO NOT send an Authorization header at all.\n"
             "    - If is_public=true → expect 2xx (public endpoints allow unauthenticated access)\n"
             "    - If is_public=false → expect 401 or 403\n"
-            "6. For INVALID_TOKEN tests, use the literal string `<INVALID_TOKEN>` and expect 401 (or any 4xx/5xx)\n"
+            f"6. For INVALID_TOKEN tests, use the literal string `<INVALID_TOKEN>` and {INVALID_TOKEN_EXPECTATION}\n"
             "7. Set alternateAcceptable status codes for inconsistency roles (e.g., [500, 502, 503, 403])\n\n"
             "PATH AND QUERY PARAMETERS:\n"
             "    - Path parameters: Replace placeholders in the URL with realistic values based on type\n"
@@ -127,13 +133,13 @@ def _get_rules(inconsistency: bool = False) -> str:
         "   - UUID fields → use realistic UUID format like \"550e8400-e29b-41d4-a716-446655440000\"\n"
         "3. Use strict token placeholders: `<ADMIN_TOKEN>`, `<USER_TOKEN>`, etc. DO NOT use variables.\n"
         "4. For ANONYMOUS tests, DO NOT send an Authorization header at all.\n"
-        "5. For INVALID_TOKEN tests, use the literal string `<INVALID_TOKEN>` and expect 401 (or any 4xx/5xx)\n"
+        f"5. For INVALID_TOKEN tests, use the literal string `<INVALID_TOKEN>` and {INVALID_TOKEN_EXPECTATION}\n"
         "6. Map roles to expected statuses:\n"
         "   - Roles in allowed_roles → expect 2xx\n"
         "   - Roles in denied_roles → expect 403\n"
         "   - ANONYMOUS when is_public=true → expect 2xx (public endpoints allow unauthenticated access)\n"
         "   - ANONYMOUS when is_public=false → expect 401 or 403\n"
-        "   - INVALID_TOKEN → expect 401 (or any 4xx/5xx, use alternateAcceptable: [400, 403, 500, 502, 503])\n\n"
+        f"   - INVALID_TOKEN → {INVALID_TOKEN_EXPECTATION}\n\n"
         "PATH AND QUERY PARAMETERS:\n"
         "   - Path parameters: Replace placeholders in the URL with realistic values based on type\n"
         "       - Long/int IDs → use numbers like 1, 123, 42\n"

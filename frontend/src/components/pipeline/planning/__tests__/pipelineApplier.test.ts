@@ -220,6 +220,7 @@ describe('pendingConfigurationFor', () => {
                 cardCount: 2, // base and comparison System Source, guided once
             },
             { cardType: 'PROMPT_GENERATE', cardTitle: CARD_CONFIG.PROMPT_GENERATE.title, kind: 'during_run', hint: RUNTIME_INTERACTION_HINTS.PROMPT_GENERATE, cardCount: 1 },
+            { cardType: 'TEST_GENERATE', cardTitle: CARD_CONFIG.TEST_GENERATE.title, kind: 'during_run', hint: RUNTIME_INTERACTION_HINTS.TEST_GENERATE, cardCount: 1 },
             { cardType: 'TEST_EXECUTOR', cardTitle: CARD_CONFIG.TEST_EXECUTOR.title, kind: 'during_run', hint: RUNTIME_INTERACTION_HINTS.TEST_EXECUTOR, cardCount: 1 },
         ]);
     });

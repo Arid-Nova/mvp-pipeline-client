@@ -345,7 +345,9 @@ export const REQUIRED_USER_CONFIG: Partial<Record<CardType, RequiredUserConfig>>
 /** Steps that need user action during a run, after upstream cards have produced results. */
 export const RUNTIME_INTERACTION_HINTS: Partial<Record<CardType, string>> = {
     // processNextNodes PROMPT_GENERATE: "No scenarios selected. Please check scenarios in the previous card."
-    PROMPT_GENERATE: 'After Scenario Generation runs, select the scenarios to use in the Scenario Generation card.',
+    // PROMPT_GENERATE and TEST_GENERATE start only from their own cards, except in the JavaScript stages.
+    PROMPT_GENERATE: 'After Scenario Generation runs, select the testing scenarios. For Java systems, then click "Generate Prompts" (or "Regenerate") on this card.',
+    TEST_GENERATE: 'For Java systems, click "Execute LLM" (or "Regenerate Tests") on this card after the prompts are ready.',
     // TestExecutorCard: generated tests are executed only via its "Launch Test Executor" button.
     TEST_EXECUTOR: 'Generated tests are run from this card with "Launch Test Executor"; check the target URL first (default http://localhost:1234).',
 };

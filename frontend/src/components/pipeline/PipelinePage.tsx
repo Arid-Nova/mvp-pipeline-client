@@ -2,6 +2,7 @@ import { runJavaScriptStage, unsupportedDownstreamReason, sourceLanguages, secur
 import { postJavaScriptStage } from '../../services/api';
 import { JavaScriptAnalysisCard } from './cards/JavaScriptAnalysisCard';
 import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { 
     fetchIRFromRepo, 
     verifySystem, 
@@ -47,6 +48,12 @@ import { VerificationComparisonCard } from './cards/VerificationComparisonCard';
 
 // Canvas Components
 import ChatbotPanel from '../chatbot/ChatbotPanel';
+import { 
+    deriveWorkflowQuestionSuggestions, 
+    workflowQuestionSuggestionSignature,
+    normalizeTestExecutionSummary 
+} from './workflowQuestionSuggestions';
+import { deriveWorkflowEvidence } from './workflowEvidence';
 import { FeedbackModal } from './canvas/FeedbackModal';
 import { PipelineCanvas } from './canvas/PipelineCanvas';
 import { ToolboxSidebar } from './canvas/ToolboxSideBar';
@@ -87,6 +94,9 @@ let inMemoryPipelineCache: {
 } | null = null;
 
 const PipelinePage: React.FC = () => {
+    const location = useLocation();
+    const navigate = useNavigate();
+
     // Pipeline Tour State
     const [runTour, setRunTour] = useState(false);
 
@@ -739,6 +749,7 @@ const PipelinePage: React.FC = () => {
         // Send the IR content the frontend already holds so the chatbot can answer even when
         // the IR was never persisted server-side (e.g. a locally uploaded snapshot).
         const irPayload = irSource?.data?.payload?.irJson || irHolder?.data?.payload?.irJson;
+        const workflowEvidence = deriveWorkflowEvidence(nodes);
 
         return {
             systemName,
@@ -746,9 +757,24 @@ const PipelinePage: React.FC = () => {
             indexId,
             runId: pipelineRunId,
             commitId,
-            irPayload
+            irPayload,
+            workflowEvidence
         };
     }, [nodes, pipelineRunId]);
+
+    const workflowQuestionSuggestionCacheRef = useRef<{
+        signature: string;
+        suggestions: ReturnType<typeof deriveWorkflowQuestionSuggestions>;
+    } | null>(null);
+    const workflowQuestionSuggestions = useMemo(() => {
+        const signature = workflowQuestionSuggestionSignature(nodes, connections);
+        const cached = workflowQuestionSuggestionCacheRef.current;
+        if (cached?.signature === signature) return cached.suggestions;
+
+        const suggestions = deriveWorkflowQuestionSuggestions(nodes, connections);
+        workflowQuestionSuggestionCacheRef.current = { signature, suggestions };
+        return suggestions;
+    }, [nodes, connections]);
 
     // --- Actions ---
     const addNode = (type: CardType) => {
@@ -799,14 +825,45 @@ const PipelinePage: React.FC = () => {
     };
 
     const updateNodeData = useCallback((id: string, newData: Partial<NodeData['data']>) => {
-        setNodes(prevNodes => 
-            prevNodes.map(node => 
-                node.id === id 
-                    ? { ...node, data: { ...node.data, ...newData } } 
-                    : node
-            )
+        const updatedNodes = nodesRef.current.map(node =>
+            node.id === id
+                ? { ...node, data: { ...node.data, ...newData } }
+                : node
         );
+        nodesRef.current = updatedNodes;
+        if (inMemoryPipelineCache) {
+            inMemoryPipelineCache = { ...inMemoryPipelineCache, nodes: updatedNodes };
+        }
+        setNodes(updatedNodes);
     }, []);
+
+    useEffect(() => {
+        const routeState = location.state;
+        if (!routeState || typeof routeState !== 'object'
+            || !Object.prototype.hasOwnProperty.call(routeState, 'testExecutionCompletion')) {
+            return;
+        }
+
+        const completion = (routeState as Record<string, unknown>).testExecutionCompletion;
+        if (completion && typeof completion === 'object' && !Array.isArray(completion)) {
+            const { nodeId, summary } = completion as Record<string, unknown>;
+            const targetNode = typeof nodeId === 'string'
+                ? nodes.find((node) => node.id === nodeId && node.type === 'TEST_EXECUTOR')
+                : undefined;
+            const normalizedSummary = normalizeTestExecutionSummary(summary);
+
+            if (targetNode && normalizedSummary) {
+                updateNodeData(targetNode.id, { testExecutionSummary: normalizedSummary });
+            }
+        }
+
+        // Router state is a one-time handoff. Remove it after consumption so remounts
+        // cannot apply the same completion to a later canvas state.
+        navigate(`${location.pathname}${location.search}${location.hash}`, {
+            replace: true,
+            state: null,
+        });
+    }, [location.state, location.pathname, location.search, location.hash, nodes, updateNodeData, navigate]);
 
     const handleNodeDragStart = (e: React.DragEvent, id: string) => {
         setDragNodeId(id);
@@ -1074,7 +1131,8 @@ const PipelinePage: React.FC = () => {
             // Execute the specific node logic
             await processNextNodes(upstreamNode?.id || '', payload, updateStatus, {
                 signal: abortControllerRef.current.signal,
-                killSwitch: killSwitchRef
+                killSwitch: killSwitchRef,
+                requestedNodeId: nodeId
             });
         } catch (error: any) {
             if (error.name === 'AbortError') {
@@ -1201,7 +1259,7 @@ const PipelinePage: React.FC = () => {
         sourceId: string, 
         payload: any, 
         updateStatus: Function,
-        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean> }
+        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean>, requestedNodeId?: string }
     ) => {
         const outgoing = connections.filter(c => c.source === sourceId);
         
@@ -1220,7 +1278,11 @@ const PipelinePage: React.FC = () => {
                 const liveInputs = (nodesRef.current || nodes).filter(n =>
                     connections.some(c => c.source === n.id && c.target === targetNode.id));
                 
-                const javascript = await runJavaScriptStage(targetNode.type, payload, {
+                // These stages save the payload on their card and never read componentPayload, so leave it out.
+                const stagePayload = payload && { ...payload };
+                if (stagePayload) delete stagePayload.componentPayload;
+
+                const javascript = await runJavaScriptStage(targetNode.type, stagePayload, {
                     ...targetNode.data,
                     javascriptComparisonInputs: liveInputs.map(n => ({ id: n.id, type: n.type, status: n.status, position: { y: n.y }, data: n.data }))
                 },
@@ -1231,6 +1293,14 @@ const PipelinePage: React.FC = () => {
                     if (javascript.waiting) continue;
                     await processNextNodes(targetNode.id, javascript.payload, updateStatus, options);
                     
+                    continue;
+                }
+
+                // These steps use the reviewed selection and can make LLM calls, so only their own button
+                // starts them. The JavaScript stages above don't call an LLM, so they still run automatically.
+                if ((targetNode.type === 'PROMPT_GENERATE' || targetNode.type === 'TEST_GENERATE')
+                    && options?.requestedNodeId !== targetNode.id) {
+                    updateStatus(targetNode.id, 'idle', 'Ready. Review the previous card, then start this step.');
                     continue;
                 }
 
@@ -1377,7 +1447,7 @@ const PipelinePage: React.FC = () => {
 
                     updateStatus(targetNode.id, 'completed', 'Components Stored.', { componentPayload: compPayload });
                     
-                    await processNextNodes(targetNode.id, incomingPayload, updateStatus, options);
+                    await processNextNodes(targetNode.id, { ...incomingPayload, componentPayload: compPayload }, updateStatus, options);
                 }
 
                 else if (targetNode.type === 'IR_HOLDER') {
@@ -1402,7 +1472,8 @@ const PipelinePage: React.FC = () => {
                         `Received ${generatedTests.length} tests. Ready for execution.`, 
                         { 
                             tests: generatedTests,
-                            executionStarted: false 
+                            executionStarted: false,
+                            testExecutionSummary: undefined,
                         }
                     );
                 } 
@@ -1460,7 +1531,9 @@ const PipelinePage: React.FC = () => {
                         connections.some(c => c.source === n.id && c.target === targetNode.id)
                     );
 
-                    const endpoints = componentHolderNode?.data.componentPayload?.endpoints;
+                    // Canvas state from this run may not have rendered yet, so use the result passed by the holder.
+                    const componentPayload = payload?.componentPayload ?? componentHolderNode?.data.componentPayload;
+                    const endpoints = componentPayload?.endpoints;
                     
                     if (!endpoints) {
                         throw new Error("No endpoints found. Please connect a COMPONENT HOLDER to this card and ensure it has run.");
@@ -1502,8 +1575,8 @@ const PipelinePage: React.FC = () => {
                     updateStatus(targetNode.id, 'running', statusMsg + '...');
 
                     // Actually retrueving the scnarios from the API
-                    const indexId = componentHolderNode?.data.componentPayload?.id;
-                    const authVecId = componentHolderNode?.data.componentPayload?.authvecid;
+                    const indexId = componentPayload?.id;
+                    const authVecId = componentPayload?.authvecid;
 
                     if (!authVecId) {
                         throw new Error("Authorization scenarios are unavailable: this component analysis has no supported authorization-policy vectors.");
@@ -2149,6 +2222,7 @@ const PipelinePage: React.FC = () => {
 
             <ChatbotPanel
                 activeContext={chatbotContext}
+                workflowQuestionSuggestions={workflowQuestionSuggestions}
                 onApplyPipelineSuggestion={applyPipelineSuggestion}
                 canvasIsEmpty={nodes.length === 0}
                 isPipelineRunning={isRunning}
