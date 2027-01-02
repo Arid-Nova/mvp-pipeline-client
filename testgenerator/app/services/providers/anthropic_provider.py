@@ -1,5 +1,6 @@
 from anthropic import AsyncAnthropic
-from .base import LLMProvider
+from .base import SYSTEM_PROMPT, LLMProvider
+from .errors import TestGenerationError
 import os
 
 class AnthropicProvider(LLMProvider):
@@ -13,7 +14,7 @@ class AnthropicProvider(LLMProvider):
             response = await self.client.messages.create(
                 model=self.model_name,
                 max_tokens=4000,
-                system="You are an expert Java Test Generation Assistant. Output ONLY valid Java code. Do not include markdown blocks.",
+                system=SYSTEM_PROMPT,
                 messages=[
                     {"role": "user", "content": prompt}
                 ],
@@ -21,4 +22,4 @@ class AnthropicProvider(LLMProvider):
             )
             return response.content[0].text.strip()
         except Exception as e:
-            return f"Error generating test: {str(e)}"
+            raise TestGenerationError(str(e)) from e

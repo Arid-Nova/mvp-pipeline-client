@@ -2,6 +2,14 @@
 
 A comprehensive platform for visualizing, verifying, and introspecting microservice architectures. This tool combines 3D architectural visualization with formal verification, neuro-symbolic risk analysis, and automated test generation to facilitate holistic analysis of a distributed system in one place.
 
+## Multi-language contribution
+
+The backend and component service consume CIMET v1.3.0 from JitPack with per-file Java,
+JavaScript/TypeScript, Python, Go and C# parsing, including mixed repositories and multiple
+repository inputs. Architecture and security coverage differ by language; unsupported policy
+stages remain explicit. See [build, requests, tests and extension guidance](docs/polyglot-integration.md)
+and [JavaScript source reports](docs/javascript-analysis.md).
+
 ## Core Modules
 ### 1. CIMET-IR Visualizer
 
@@ -108,6 +116,54 @@ The following Docker containers are used in the MVP:
 You can view the logs of the running containers using the following command:
 ```sh
 docker-compose logs -f
+```
+
+## Local Chatbot Runtime (S12-M1)
+
+The backend now supports local chatbot runtime configuration through environment variables. Defaults are local-only and do not require cloud API keys.
+
+- `CHATBOT_PROVIDER` (default: `OLLAMA`, valid: `OLLAMA`, `LLAMA_CPP`, `OPENAI_COMPATIBLE`)
+- `CHATBOT_MODEL` (default: `llama3.2`)
+- `CHATBOT_BASE_URL` (default: `http://ollama:11434`)
+- `CHATBOT_TIMEOUT_MS` (default: `30000`)
+- `CHATBOT_MAX_TOKENS` (default: `1024`)
+- `CHATBOT_TEMPERATURE` (default: `0.2`)
+- `CHATBOT_HISTORY_MAX_MESSAGES` (default: `4`, valid: `0`–`8`)
+
+`docker-compose.yaml` passes these into the `chatbot` service. You can override any value via shell env or `.env` file before `docker compose up`.
+
+Optional local model runtime:
+- `ollama` service is available behind the Compose profile `local-llm`.
+- Start it only when needed: `docker compose --profile local-llm up -d ollama`.
+
+Health check:
+
+```sh
+curl http://localhost:8080/chatbot/health
+```
+
+Using the chatbot panel:
+- Open `http://localhost:3000` and navigate to the primary pipeline workflow.
+- Click the `Chatbot` floating button.
+- Ask a question (for example: `What system context is currently selected?`).
+- The UI sends requests to backend endpoints only: `GET /chatbot/health` and `POST /chatbot/query`.
+
+Known S12-M1 limitation:
+- Evidence retrieval is intentionally minimal (context placeholder evidence only).
+- Full IR/graph retrieval and ranking-based grounding are deferred to **S12-M2**.
+
+### No-Cloud Validation (S12-M1)
+
+Run the chatbot local-only validation checks:
+
+```sh
+./scripts/validate-chatbot-local-only.sh
+```
+
+Run backend tests explicitly with cloud env vars absent:
+
+```sh
+env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GROQ_API_KEY mvn -q -f backend/pom.xml test
 ```
 
 ## Stopping the Application

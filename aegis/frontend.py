@@ -1,34 +1,23 @@
 # ahp_tool.py
 import json
 import numpy as np
-import configparser
+
 import os
 import gzip
 import json
+
 from flask_cors import CORS
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify
+
 from src.services.mongo_service import MongoService
 from src.services.neo4j_service import Neo4jService
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify
 from src.ahp_calculator import AHPCalculator
 
 app = Flask(__name__,
             template_folder='templates',
             static_folder='static')
-app.secret_key = os.urandom(24)
-CORS(app, origins=["http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com","http://localhost:5600"])
-
-# When deployed behind a reverse proxy (Caddy) that mounts this app at a
-# sub-path like /aegis-ui, set AEGIS_URL_PREFIX=/aegis-ui so url_for() generates
-# correctly-prefixed URLs for static assets and redirects. The proxy strips the
-# prefix from PATH_INFO; we add it back as SCRIPT_NAME so Flask sees the routes
-# unchanged but builds URLs with the prefix.
-_url_prefix = os.environ.get("AEGIS_URL_PREFIX", "").rstrip("/")
-if _url_prefix:
-    _inner_wsgi = app.wsgi_app
-    def _prefix_middleware(environ, start_response):
-        environ["SCRIPT_NAME"] = _url_prefix
-        return _inner_wsgi(environ, start_response)
-    app.wsgi_app = _prefix_middleware
+app.secret_key = os.urandom(24) 
+CORS(app, origins=["http://localhost:3000","http://localhost:5600"])
 
 CONFIG_FILE_PATH = 'configs/calibration_config.json'
 try:
@@ -52,6 +41,10 @@ except Exception as e:
 @app.route('/')
 def index():
     return render_template('index.html')
+
+@app.route('/health')
+def health_check():
+    return {"status": "ok", "service": "aegis-dashboard", "description": "Aegis dashboard service is running"}, 200
 
 @app.route('/ahp')
 def ahp_startup():
@@ -206,22 +199,18 @@ def visualize():
     ir_id = request.args.get('id')
     if not ir_id:
         return render_template('notfound.html')
-
-    config = configparser.ConfigParser()
-    config.read('config.ini')
-    config_dict = {s: dict(config.items(s)) for s in config.sections()}
     
     mongo_service = MongoService(
-        uri=config_dict['MONGO']['uri'],
-        db_name=config_dict['MONGO']['db_name']
+        uri=os.getenv('MONGO_URI'),
+        db_name=os.getenv('MONGO_DB_NAME')
     )
     
     try:
         mongo_query = {}
         mongo_query['irID'] = ir_id
 
-        existing = mongo_service.find(
-            config_dict['MONGO']['collection_name'], 
+        existing = mongo_service.find_one(
+            os.getenv('MONGO_COLLECTION_NAME'),
             mongo_query)
         
         if existing:
@@ -230,31 +219,28 @@ def visualize():
             return render_template('notfound.html')
     except Exception:
         return render_template('errorpage.html')
+    finally:
+        mongo_service.close()
 
 @app.route('/api/results')
 def get_results():
-    config = configparser.ConfigParser()
-    config.read('config.ini')
-    config_dict = {s: dict(config.items(s)) for s in config.sections()}
-    
+    ir_id = request.args.get('irID')
+    if not ir_id:
+        return []
     mongo_service = MongoService(
-        uri=config_dict['MONGO']['uri'],
-        db_name=config_dict['MONGO']['db_name']
+        uri=os.getenv('MONGO_URI'),
+        db_name=os.getenv('MONGO_DB_NAME')
     )
 
     try:
-        ir_id = request.args.get('irID')
+        mongo_query = {'irID': ir_id}
 
-        mongo_query = {}
-        if ir_id:
-            mongo_query['irID'] = ir_id
-
-        existing = mongo_service.find(
-            config_dict['MONGO']['collection_name'], 
+        existing = mongo_service.find_one(
+            os.getenv('MONGO_COLLECTION_NAME'),
             mongo_query)
         
         if existing:
-            result_doc = existing[0]
+            result_doc = dict(existing)
             
             if '_id' in result_doc:
                 del result_doc['_id']
@@ -280,18 +266,17 @@ def get_results():
     except Exception as e:
         print(f"Error retrieving results: {e}")
 
+    finally:
+        mongo_service.close()
+
     return []
 
 @app.route('/api/callgraph/<path:endpoint_id>')
 def get_callgraph(endpoint_id):
-    config = configparser.ConfigParser()
-    config.read('config.ini')
-    config_dict = {s: dict(config.items(s)) for s in config.sections()}
-
     neo4j_service = Neo4jService(
-            uri=config_dict['NEO4J']['uri'],
-            user=config_dict['NEO4J']['username'],
-            password=config_dict['NEO4J']['password']
+            uri=os.getenv('NEO4J_URI'),
+            user=os.getenv('NEO4J_USERNAME'),
+            password=os.getenv('NEO4J_PASSWORD')
         )
     
     cypher_query = """

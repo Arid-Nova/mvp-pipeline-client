@@ -1,5 +1,6 @@
 from openai import AsyncOpenAI
-from .base import LLMProvider
+from .base import SYSTEM_PROMPT, LLMProvider
+from .errors import TestGenerationError
 import os
 
 class OpenAIProvider(LLMProvider):
@@ -15,11 +16,11 @@ class OpenAIProvider(LLMProvider):
             response = await self.client.chat.completions.create(
                 model=self.model_name,
                 messages=[
-                    {"role": "system", "content": "You are an expert Java Test Generation Assistant. Output ONLY valid Java code. Do not include markdown blocks like ```java."},
+                    {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": prompt}
                 ],
                 temperature=self.temperature, 
             )
             return response.choices[0].message.content.strip()
         except Exception as e:
-            return f"Error generating test: {str(e)}"
+            raise TestGenerationError(str(e)) from e

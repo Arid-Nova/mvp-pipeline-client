@@ -36,6 +36,8 @@ export interface RepositoryMeta {
     repoUrl: string;
     branch: string;
     commitId: string;
+    language?: 'auto' | 'polyglot' | 'java' | 'javascript' | 'typescript' | 'python' | 'go' | 'csharp';
+    componentKind?: 'backend' | 'frontend';
 }
 
 export interface PipelinePayload {
@@ -43,6 +45,20 @@ export interface PipelinePayload {
     systemName: string;
     metadata: RepositoryMeta[];
     additional?: any;
+}
+
+export interface TestExecutionSummary {
+    completed: true;
+    totalTests: number;
+    passedTests: number;
+    failedTests: number;
+    skippedTests: number;
+    errorTests: number;
+    durationMs?: number;
+    failures?: Array<{
+        testName: string;
+        message?: string;
+    }>;
 }
 
 export interface NodeData {
@@ -65,10 +81,15 @@ export interface NodeData {
         changeImpactPayload?: any;
         payload?: PipelinePayload; 
         verificationResult?: VerificationResponse;
+        securityReport?: any;
+        javascriptAnalysis?: any;
+        expectedPolicy?: any;
+        fixtureSet?: string;
         scenarioPayload?: ScenarioPayload;
         selectedScenarios?: string[];
         promptPayload?: PromptPayload;
         testSuitePayload?: TestSuitePayload;
+        testExecutionSummary?: TestExecutionSummary;
         selectedLlm?: string;
         language?: string;
         isExpanded?: boolean;
@@ -122,9 +143,17 @@ export interface TestSuiteItem {
     test_code: string;
 }
 
+export interface GenerationFailure {
+    scenario_id: string;
+    error: string;
+}
+
 export interface TestSuitePayload {
     status: string;
     tests: TestSuiteItem[];
+    generated?: number;
+    failed?: number;
+    errors?: GenerationFailure[];
 }
 
 export interface MatrixData {
@@ -134,3 +163,4 @@ export interface MatrixData {
     riskFactors: Record<string, Set<string>>;
     centralities: Record<string, number>;
 }
+

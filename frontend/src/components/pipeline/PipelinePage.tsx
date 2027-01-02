@@ -1,4 +1,8 @@
-import React, { useState, useRef, useCallback, useEffect } from 'react';
+import { runJavaScriptStage, unsupportedDownstreamReason, sourceLanguages, securityReportFromPayload } from '../../utils/javascriptWorkflow';
+import { postJavaScriptStage } from '../../services/api';
+import { JavaScriptAnalysisCard } from './cards/JavaScriptAnalysisCard';
+import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { 
     fetchIRFromRepo, 
     verifySystem, 
@@ -11,7 +15,8 @@ import {
     fetchChangeImpact,
     saveSession,
     loadSession,
-    recordUserFeedback
+    recordUserFeedback,
+    summarizePipelineResults
 } from '../../services/api';
 import { canonicalizeGithubUrl } from '../../utils/githubUrl';
 import { track, PipelineEvent } from '../../analytics/posthog';
@@ -20,6 +25,7 @@ import { RepositoryInput, VerificationInput } from '../../services/types';
 import { CardType, SystemPayload, ComponentPayload, PipelinePayload, NodeData, Connection, ScenarioPayload} from './models';
 
 // Configuration and Constants
+import { env } from '../../config';
 import {CATEGORIES, VALID_CONNECTIONS} from './pipelineConfig'
 import sessionDictionary from '../../utils/sessionDictionary.json';
 
@@ -41,20 +47,43 @@ import { IRGenerationCard } from './cards/IRGenerationCard';
 import { VerificationComparisonCard } from './cards/VerificationComparisonCard';
 
 // Canvas Components
+import ChatbotPanel from '../chatbot/ChatbotPanel';
+import { 
+    deriveWorkflowQuestionSuggestions, 
+    workflowQuestionSuggestionSignature,
+    normalizeTestExecutionSummary 
+} from './workflowQuestionSuggestions';
+import { deriveWorkflowEvidence } from './workflowEvidence';
 import { FeedbackModal } from './canvas/FeedbackModal';
 import { PipelineCanvas } from './canvas/PipelineCanvas';
 import { ToolboxSidebar } from './canvas/ToolboxSideBar';
 import { PipelineHeader } from './canvas/PiplelineHeader';
 import { ChangeImpactCard } from './cards/ChangeImpactCard';
+import NotificationToast from '../generic/NotificationToast';
+import { DemoWarningModal } from './canvas/DemoWarningModal';
 import { SecurityRegressionCard } from './cards/SecurityRegressionCard';
 import { Notification as ToastNotification } from '../../utils/notifications';
-import NotificationToast from '../generic/NotificationToast';
 
 // Tour Component
 import { PipelineTour } from './tour/PipelineTour';
 import { TemplateLibraryModal } from './canvas/TemplateLibraryModal';
 
+// CoT Summary Components 
+import { SummaryStep, SummaryModal } from './summary/SummaryModal';
+import { SummaryPrompt } from './summary/SummaryPrompt'
+
+// Utilities
 import { decompressPayload } from '../../utils/decompress';
+import { ExportModal } from './export/ExportModal';
+import { ValidatedSuggestion } from './planning/pipelineValidator';
+import { APPLY_FAILURE_MESSAGES, ApplyFailureReason } from './planning/pipelineApplyFailures';
+import {
+    ApplyError,
+    ApplyResult,
+    MaterializedSuggestion,
+    historyAfterApply,
+    materializeSuggestion,
+} from './planning/pipelineApplier';
 
 // In-browser cache to avoid data resetting
 let inMemoryPipelineCache: { 
@@ -65,8 +94,14 @@ let inMemoryPipelineCache: {
 } | null = null;
 
 const PipelinePage: React.FC = () => {
+    const location = useLocation();
+    const navigate = useNavigate();
+
     // Pipeline Tour State
     const [runTour, setRunTour] = useState(false);
+
+    // Demo Warning State 
+    const [showDemoWarning, setShowDemoWarning] = useState(false);
 
     // Zoom and Pan State
     const [scale, setScale] = useState(1);
@@ -83,6 +118,12 @@ const PipelinePage: React.FC = () => {
 
     // Feedback State
     const [showFeedback, setShowFeedback] = useState(false);
+
+    // Summary States
+    const [showSummaryPrompt, setShowSummaryPrompt] = useState(false);
+    const [showSummaryModal, setShowSummaryModal] = useState(false);
+    const [isSummarizing, setIsSummarizing] = useState(false);
+    const [summarySteps, setSummarySteps] = useState<SummaryStep[]>([]);
 
     // History States (Undo/Redo)
     const [history, setHistory] = useState<{nodes: NodeData[], connections: Connection[]}[]>([{ nodes: [], connections: [] }]);
@@ -101,6 +142,9 @@ const PipelinePage: React.FC = () => {
 
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
     const lastSavedStateRef = useRef<string>('');
+
+    // Export Modal State (should be a saved session to export)
+    const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
     useEffect(() => {
         lastSavedStateRef.current = JSON.stringify({ nodes, connections });
@@ -210,6 +254,38 @@ const PipelinePage: React.FC = () => {
         }
     };
 
+    // Demo Warning 
+    useEffect(() => {
+        const checkWarning = () => {
+            const isDemo = env.IS_DEMO_VERSION === 'true';
+            const alreadyShown = sessionStorage.getItem('demo_warning_shown') === 'true';
+            if (isDemo && !alreadyShown) {
+                setShowDemoWarning(true);
+            }
+        };
+
+        if (sessionStorage.getItem('trigger_pipeline_tour') === 'true') {
+            setRunTour(true);
+        } else {
+            checkWarning();
+        }
+
+        const handleTriggerTour = () => {
+            setShowDemoWarning(false); 
+            setRunTour(true);
+        };
+
+        window.addEventListener('trigger-pipeline-tour', handleTriggerTour);
+        return () => {
+            window.removeEventListener('trigger-pipeline-tour', handleTriggerTour);
+        };
+    }, []);
+
+    const handleWarningClose = () => {
+        setShowDemoWarning(false);
+        sessionStorage.setItem('demo_warning_shown', 'true');
+    };
+
     // Tour Trigger from App
     useEffect(() => {
         if (sessionStorage.getItem('trigger_pipeline_tour') === 'true') {
@@ -232,6 +308,12 @@ const PipelinePage: React.FC = () => {
 
         document.body.style.pointerEvents = 'auto';
         document.body.style.overflow = 'auto';
+
+        const isDemo = env.IS_DEMO_VERSION === 'true';
+        const alreadyShown = sessionStorage.getItem('demo_warning_shown') === 'true';
+        if (isDemo && !alreadyShown) {
+            setShowDemoWarning(true);
+        }
     };
 
     // Feedback from the user
@@ -592,11 +674,58 @@ const PipelinePage: React.FC = () => {
     // Pipeline Execution States
     const [isLinking, setIsLinking] = useState<string | null>(null);
     const [isRunning, setIsRunning] = useState(false);
+    const [pipelineRunId, setPipelineRunId] = useState<string>();
+    const runCounterRef = useRef<number>(1);
+
+    // Issue #60 (P60-M1-007): apply a selected ValidatedSuggestion, on an EMPTY canvas only.
+    // The handler reads live state through this ref, never the UI's rendered `canvasIsEmpty`,
+    // so even a stale handler reference cannot add a pipeline next to existing work.
+    const liveCanvasRef = useRef({ nodes, connections, isRunning, history, historyIndex });
+    liveCanvasRef.current = { nodes, connections, isRunning, history, historyIndex };
+
+    const applyPipelineSuggestion = (suggestion: ValidatedSuggestion): ApplyResult => {
+        const live = liveCanvasRef.current;
+        const fail = (reason: ApplyFailureReason): ApplyResult => ({ ok: false, reason, message: APPLY_FAILURE_MESSAGES[reason] });
+
+        // Guards, before anything is computed or changed. Never clears, saves, confirms or runs.
+        if (live.nodes.length > 0) return fail('canvas_not_empty');
+        if (live.isRunning) return fail('pipeline_running');
+
+        // Compute everything first: graph, history, viewport and notification.
+        let materialized: MaterializedSuggestion;
+        try {
+            materialized = materializeSuggestion(suggestion);
+        } catch (error) {
+            return fail(error instanceof ApplyError ? error.reason : 'invalid');
+        }
+        const next = historyAfterApply(
+            live.history,
+            live.historyIndex,
+            { nodes: live.nodes, connections: live.connections },
+            { nodes: materialized.nodes, connections: materialized.connections },
+            MAX_HISTORY_STATES
+        );
+        const toConfigure = materialized.pendingConfiguration.filter((p) => p.kind === 'before_run').map((p) => p.cardTitle);
+        const message = toConfigure.length
+            ? `Pipeline added. Next: configure ${toConfigure.join(', ')}, then press Run.`
+            : 'Pipeline added. Press Run when you are ready.';
+
+        // Commit in one synchronous step (React batches these into a single render).
+        setNodes(materialized.nodes);
+        setConnections(materialized.connections);
+        setHistory(next.history);
+        setHistoryIndex(next.historyIndex);
+        setScale(1);
+        setOffset({ x: 0, y: 0 });
+        setNotification({ type: 'success', message, duration: 5000 });
+        liveCanvasRef.current = { ...live, nodes: materialized.nodes, connections: materialized.connections, history: next.history, historyIndex: next.historyIndex };
+
+        return { ok: true, addedNodeIds: materialized.addedNodeIds, pendingConfiguration: materialized.pendingConfiguration };
+    };
 
     // Pipeline Stoppage States     
     const abortControllerRef = useRef<AbortController | null>(null);
     const killSwitchRef = useRef<boolean>(false);
-
     // Dragging state
     const [dragNodeId, setDragNodeId] = useState<string | null>(null);
     const [touchDragNodeId, setTouchDragNodeId] = useState<string | null>(null);
@@ -606,6 +735,46 @@ const PipelinePage: React.FC = () => {
     const pinchDistanceRef = useRef<number | null>(null);
 
     const canvasRef = useRef<HTMLDivElement>(null);
+
+    // Chatbot context state
+    const chatbotContext = useMemo(() => {
+        const systemInput = nodes.find((node) => node.type === "SYSTEM_INPUT");
+        const irSource = nodes.find((node) => node.type === "UPLOAD_IR");
+        const irHolder = nodes.find((node) => node.type === "IR_HOLDER");
+        const componentHolder = nodes.find((node) => node.type === "COMPONENT_HOLDER");
+        const systemName = systemInput?.data?.systemName || irSource?.data?.payload?.systemName;
+        const commitId = irSource?.data?.payload?.metadata?.[0]?.commitId;
+        const irId = irSource?.data?.payload?.irJson?.id || irHolder?.data?.payload?.irJson?.id;
+        const indexId = componentHolder?.data?.componentPayload?.id;
+        // Send the IR content the frontend already holds so the chatbot can answer even when
+        // the IR was never persisted server-side (e.g. a locally uploaded snapshot).
+        const irPayload = irSource?.data?.payload?.irJson || irHolder?.data?.payload?.irJson;
+        const workflowEvidence = deriveWorkflowEvidence(nodes);
+
+        return {
+            systemName,
+            irId,
+            indexId,
+            runId: pipelineRunId,
+            commitId,
+            irPayload,
+            workflowEvidence
+        };
+    }, [nodes, pipelineRunId]);
+
+    const workflowQuestionSuggestionCacheRef = useRef<{
+        signature: string;
+        suggestions: ReturnType<typeof deriveWorkflowQuestionSuggestions>;
+    } | null>(null);
+    const workflowQuestionSuggestions = useMemo(() => {
+        const signature = workflowQuestionSuggestionSignature(nodes, connections);
+        const cached = workflowQuestionSuggestionCacheRef.current;
+        if (cached?.signature === signature) return cached.suggestions;
+
+        const suggestions = deriveWorkflowQuestionSuggestions(nodes, connections);
+        workflowQuestionSuggestionCacheRef.current = { signature, suggestions };
+        return suggestions;
+    }, [nodes, connections]);
 
     // --- Actions ---
     const addNode = (type: CardType) => {
@@ -656,14 +825,45 @@ const PipelinePage: React.FC = () => {
     };
 
     const updateNodeData = useCallback((id: string, newData: Partial<NodeData['data']>) => {
-        setNodes(prevNodes => 
-            prevNodes.map(node => 
-                node.id === id 
-                    ? { ...node, data: { ...node.data, ...newData } } 
-                    : node
-            )
+        const updatedNodes = nodesRef.current.map(node =>
+            node.id === id
+                ? { ...node, data: { ...node.data, ...newData } }
+                : node
         );
+        nodesRef.current = updatedNodes;
+        if (inMemoryPipelineCache) {
+            inMemoryPipelineCache = { ...inMemoryPipelineCache, nodes: updatedNodes };
+        }
+        setNodes(updatedNodes);
     }, []);
+
+    useEffect(() => {
+        const routeState = location.state;
+        if (!routeState || typeof routeState !== 'object'
+            || !Object.prototype.hasOwnProperty.call(routeState, 'testExecutionCompletion')) {
+            return;
+        }
+
+        const completion = (routeState as Record<string, unknown>).testExecutionCompletion;
+        if (completion && typeof completion === 'object' && !Array.isArray(completion)) {
+            const { nodeId, summary } = completion as Record<string, unknown>;
+            const targetNode = typeof nodeId === 'string'
+                ? nodes.find((node) => node.id === nodeId && node.type === 'TEST_EXECUTOR')
+                : undefined;
+            const normalizedSummary = normalizeTestExecutionSummary(summary);
+
+            if (targetNode && normalizedSummary) {
+                updateNodeData(targetNode.id, { testExecutionSummary: normalizedSummary });
+            }
+        }
+
+        // Router state is a one-time handoff. Remove it after consumption so remounts
+        // cannot apply the same completion to a later canvas state.
+        navigate(`${location.pathname}${location.search}${location.hash}`, {
+            replace: true,
+            state: null,
+        });
+    }, [location.state, location.pathname, location.search, location.hash, nodes, updateNodeData, navigate]);
 
     const handleNodeDragStart = (e: React.DragEvent, id: string) => {
         setDragNodeId(id);
@@ -832,6 +1032,23 @@ const PipelinePage: React.FC = () => {
         track(PipelineEvent.LINK_DELETED);
     };
 
+    // -- Chain of Thought Summaries Logic ---
+    const handleAcceptSummary = async () => {
+        setShowSummaryPrompt(false);
+        setShowSummaryModal(true);
+        setIsSummarizing(true);
+        
+        try {
+            const response = await summarizePipelineResults(nodes, connections);
+            setSummarySteps(response.steps);
+        } catch {
+            // console.error("Failed to generate pipeline summary:", error);
+            setIsSummarizing(false);
+        } finally {
+            setIsSummarizing(false);
+        }
+    };
+
     // --- Execution Logic ---
     const runFromNode = async (nodeId: string) => {
         const node = nodes.find(n => n.id === nodeId);
@@ -875,7 +1092,7 @@ const PipelinePage: React.FC = () => {
                 });
 
                 if (collectedIRs.length > 0) {
-                    updateStatus(nodeId, 'completed', `Stacked ${collectedIRs.length} system versions!`, {
+                    updateStatus(nodeId, 'completed', `Stacked ${collectedIRs.length} snapshots!`, {
                         timelineIRs: collectedIRs,
                         payload: { irJson: collectedIRs[collectedIRs.length - 1] }
                     });
@@ -914,7 +1131,8 @@ const PipelinePage: React.FC = () => {
             // Execute the specific node logic
             await processNextNodes(upstreamNode?.id || '', payload, updateStatus, {
                 signal: abortControllerRef.current.signal,
-                killSwitch: killSwitchRef
+                killSwitch: killSwitchRef,
+                requestedNodeId: nodeId
             });
         } catch (error: any) {
             if (error.name === 'AbortError') {
@@ -935,10 +1153,14 @@ const PipelinePage: React.FC = () => {
     };
 
     const runPipeline = async () => {
-        setIsRunning(true);
+        // Execution ID setting for tracking multiple runs in the same session
+        const currentRun = runCounterRef.current++;
+        setPipelineRunId(`${sessionName}-run-${currentRun}`);
 
+        setIsRunning(true);
         const runStartedAt = Date.now();
         let runStatus = 'completed';
+        
         track(PipelineEvent.RUN_STARTED, {
             nodeCount: nodes.length,
             connectionCount: connections.length,
@@ -950,11 +1172,12 @@ const PipelinePage: React.FC = () => {
         const updateStatus = (id: string, status: any, log?: string, dataUpdate?: any) => {
             setNodes(prev => prev.map(n => {
                 if (n.id === id) {
+                    const evaluatedData = typeof dataUpdate === 'function' ? dataUpdate(n.data) : dataUpdate;
                     return {
                         ...n,
                         status: status,
                         logs: log ? [...n.logs, log] : n.logs,
-                        data: dataUpdate ? { ...n.data, ...dataUpdate } : n.data
+                        data: evaluatedData ? { ...n.data, ...evaluatedData } : n.data
                     };
                 }
                 return n;
@@ -992,7 +1215,7 @@ const PipelinePage: React.FC = () => {
                         updateStatus(node.id, 'failed', 'No File Uploaded');
                         continue;
                     }
-                    // For uploaded files, we default the metadata if not present
+                    // For uploaded files, we default the metadata if not present (handled in Upload IR card)
                     payload = {
                         irJson: node.data.payload.irJson,
                         metadata: node.data.payload.metadata || [{
@@ -1023,6 +1246,11 @@ const PipelinePage: React.FC = () => {
                 status: runStatus,
                 durationMs: Date.now() - runStartedAt,
             });
+
+            // Triggering the summary prompt only when 'completed', not otherwise.
+            if (runStatus === 'completed') {
+                setShowSummaryPrompt(true);
+            }
         }
     };
 
@@ -1031,7 +1259,7 @@ const PipelinePage: React.FC = () => {
         sourceId: string, 
         payload: any, 
         updateStatus: Function,
-        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean> }
+        options?: { signal: AbortSignal, killSwitch: React.MutableRefObject<boolean>, requestedNodeId?: string }
     ) => {
         const outgoing = connections.filter(c => c.source === sourceId);
         
@@ -1047,15 +1275,68 @@ const PipelinePage: React.FC = () => {
             updateStatus(targetNode.id, 'running', `Receiving data...`);
             
             try {
+                const liveInputs = (nodesRef.current || nodes).filter(n =>
+                    connections.some(c => c.source === n.id && c.target === targetNode.id));
+                
+                // These stages save the payload on their card and never read componentPayload, so leave it out.
+                const stagePayload = payload && { ...payload };
+                if (stagePayload) delete stagePayload.componentPayload;
+
+                const javascript = await runJavaScriptStage(targetNode.type, stagePayload, {
+                    ...targetNode.data,
+                    javascriptComparisonInputs: liveInputs.map(n => ({ id: n.id, type: n.type, status: n.status, position: { y: n.y }, data: n.data }))
+                },
+                    (service, path, body) => postJavaScriptStage(service, path, body, options?.signal));
+                
+                if (javascript) {
+                    updateStatus(targetNode.id, javascript.waiting ? 'running' : 'completed', javascript.message, javascript.data);
+                    if (javascript.waiting) continue;
+                    await processNextNodes(targetNode.id, javascript.payload, updateStatus, options);
+                    
+                    continue;
+                }
+
+                // These steps use the reviewed selection and can make LLM calls, so only their own button
+                // starts them. The JavaScript stages above don't call an LLM, so they still run automatically.
+                if ((targetNode.type === 'PROMPT_GENERATE' || targetNode.type === 'TEST_GENERATE')
+                    && options?.requestedNodeId !== targetNode.id) {
+                    updateStatus(targetNode.id, 'idle', 'Ready. Review the previous card, then start this step.');
+                    continue;
+                }
+
                 if (targetNode.type === 'MULTI_REPO') {
                     if (payload.type !== 'SYSTEM_PAYLOAD') throw new Error("Expected System Source");
                     const sysPayload = payload as SystemPayload;
+
+                    // 1. Check if we already have a generated IR for this exact repository set
+                    const existingPayload = targetNode.data.payload as PipelinePayload | undefined;
+
+                    const isCached = existingPayload?.irJson && existingPayload?.metadata && 
+                        sysPayload.repositories.length === existingPayload.metadata.length &&
+                        sysPayload.repositories.every(currentRepo => 
+                            existingPayload.metadata!.some(cachedRepo => 
+                                (currentRepo.repoUrl || "") === cachedRepo.repoUrl &&
+                                (currentRepo.branch || "master") === cachedRepo.branch &&
+                                (currentRepo.commitId || "HEAD") === cachedRepo.commitId &&
+                                (currentRepo.language || 'java') === (cachedRepo.language || 'java') &&
+                                (currentRepo.componentKind || 'backend') === (cachedRepo.componentKind || 'backend')
+                            )
+                        );
+
+                    if (isCached) {
+                        updateStatus(targetNode.id, 'completed', 'Using cached IR...', { payload: existingPayload });
+                        await processNextNodes(targetNode.id, existingPayload, updateStatus, options);
+                        
+                        continue; 
+                    }
 
                     const input: RepositoryInput = {
                         systemName: sysPayload.systemName,
                         systemRepositories: sysPayload.repositories.map(repo => ({
                             repoBranchPair: { repositoryURL: canonicalizeGithubUrl(repo.repoUrl), branchName: repo.branch || "master" },
-                            commitID: repo.commitId || undefined
+                            commitID: repo.commitId || undefined,
+                            language: repo.language || 'java',
+                            componentKind: ['javascript', 'typescript'].includes(repo.language || '') ? (repo.componentKind || 'backend') : undefined
                         }))
                     };
 
@@ -1068,12 +1349,15 @@ const PipelinePage: React.FC = () => {
                         metadata: sysPayload.repositories.map(repo => ({
                             repoUrl: repo.repoUrl || "",
                             branch: repo.branch || "master",
-                            commitId: repo.commitId || "HEAD"
+                            commitId: repo.commitId || "HEAD",
+                            language: repo.language,
+                            componentKind: repo.componentKind
                         }))
                     };
                     updateStatus(targetNode.id, 'completed', 'IR generated.', { payload: nextPayload });
                     await processNextNodes(targetNode.id, nextPayload, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'COMPONENT_GENERATE') {
                     if (payload.type !== 'SYSTEM_PAYLOAD') throw new Error("Expected System Source");
                     const sysPayload = payload as SystemPayload;
@@ -1086,7 +1370,9 @@ const PipelinePage: React.FC = () => {
                         systemName: sysPayload.systemName,
                         systemRepositories: sysPayload.repositories.map(repo => ({
                             repoBranchPair: { repositoryURL: repo.repoUrl, branchName: repo.branch || "master" },
-                            commitID: repo.commitId || undefined
+                            commitID: repo.commitId || undefined,
+                            language: repo.language || 'java',
+                            componentKind: ['javascript', 'typescript'].includes(repo.language || '') ? (repo.componentKind || 'backend') : undefined
                         })),
                         rolePriority: rolePriorityMap,
                         defaultRolePriority: 50
@@ -1103,7 +1389,19 @@ const PipelinePage: React.FC = () => {
                     };
 
                     // Retrieves the authorization vectors
-                    const authVectors = await generateAuthVectors(generatedComponents.id, { signal: options?.signal })
+                    const scopeUnsupported = unsupportedDownstreamReason({ 
+                        irJson: generatedComponents, 
+                        metadata: sysPayload.repositories 
+                        });
+
+                    const authorizationUnsupported = Boolean(scopeUnsupported) || rawResponse.analysisCapabilities?.authorization === 'unsupported'
+                        || generatedComponents.endpointIndex?.metadata?.analysisCapabilities?.authorization === 'unsupported'
+                        || generatedComponents.componentIndex?.metadata?.analysisCapabilities?.authorization === 'unsupported';
+                    
+                    const securityReport = generatedComponents.componentIndex?.javascriptExtraction?.securityAnalysis;
+                    const authVectors = scopeUnsupported ? null : securityReport
+                        ? await postJavaScriptStage('VECTOR', '/vectors/javascript', { report: securityReport, expectedPolicy: targetNode.data.expectedPolicy }, options?.signal)
+                        : authorizationUnsupported ? null : await generateAuthVectors(generatedComponents.id, { signal: options?.signal });
 
                     const nextPayload: PipelinePayload = {
                         irJson: generatedComponents,
@@ -1111,14 +1409,20 @@ const PipelinePage: React.FC = () => {
                         metadata: sysPayload.repositories.map(repo => ({
                             repoUrl: repo.repoUrl || "",
                             branch: repo.branch || "master",
-                            commitId: repo.commitId || "HEAD"
+                            commitId: repo.commitId || "HEAD",
+                            language: repo.language,
+                            componentKind: repo.componentKind
                         })),
                         additional: authVectors
                     };
 
-                    updateStatus(targetNode.id, 'completed', 'Components generated.', { payload: nextPayload });
+                    updateStatus(targetNode.id, 'completed', scopeUnsupported
+                        ? 'Components generated. Whole-system authorization is unsupported for this source scope.'
+                        : securityReport ? 'Components and scoped JavaScript policy evidence generated.'
+                        : authorizationUnsupported ? 'Components generated. Authorization is unsupported for this source scope.' : 'Components generated.', { payload: nextPayload });
                     await processNextNodes(targetNode.id, nextPayload, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'COMPONENT_HOLDER') {
                     // Type Guard: Expects payload from COMPONENT_GENERATE
                     const incomingPayload = payload as PipelinePayload;
@@ -1136,17 +1440,17 @@ const PipelinePage: React.FC = () => {
                     
                     const compPayload: ComponentPayload = {
                         id: extractedId,
-                        authvecid: authVectors._id,
+                        authvecid: authVectors?._id || authVectors?.policyId || '',
                         endpoints: endpointsData,
                         components: componentsData
                     };
 
                     updateStatus(targetNode.id, 'completed', 'Components Stored.', { componentPayload: compPayload });
                     
-                    await processNextNodes(targetNode.id, incomingPayload, updateStatus, options);
+                    await processNextNodes(targetNode.id, { ...incomingPayload, componentPayload: compPayload }, updateStatus, options);
                 }
 
-                if (targetNode.type === 'IR_HOLDER') {
+                else if (targetNode.type === 'IR_HOLDER') {
                     // Type Guard: Expects IR
                     const irPayload = payload as PipelinePayload;
                     if (!irPayload.irJson) throw new Error("Invalid input: Expected IR JSON");
@@ -1154,7 +1458,8 @@ const PipelinePage: React.FC = () => {
                     updateStatus(targetNode.id, 'completed', 'IR Stored.', { payload: irPayload });
                     await processNextNodes(targetNode.id, irPayload, updateStatus, options);
                 } 
-                if (targetNode.type === 'TEST_EXECUTOR') {
+
+                else if (targetNode.type === 'TEST_EXECUTOR') {
                     const generatedTests = payload?.testSuitePayload?.tests;
 
                     if (!generatedTests || generatedTests.length === 0) {
@@ -1167,10 +1472,12 @@ const PipelinePage: React.FC = () => {
                         `Received ${generatedTests.length} tests. Ready for execution.`, 
                         { 
                             tests: generatedTests,
-                            executionStarted: false 
+                            executionStarted: false,
+                            testExecutionSummary: undefined,
                         }
                     );
                 } 
+
                 else if (targetNode.type === 'FORMAL_VERIFY') {
                     // Type Guard: Expects IR
                     const irPayload = payload as PipelinePayload;
@@ -1204,6 +1511,7 @@ const PipelinePage: React.FC = () => {
                     // PASS RESULT DOWNSTREAM
                     await processNextNodes(targetNode.id, downstreamPackage, updateStatus, options); 
                 }
+
                 else if (targetNode.type === 'SCENARIO_GENERATE') {
                     // 1. Look back up the graph to find the connected COMPONENT_HOLDER
                     const componentHolderNode = nodes.find(n => 
@@ -1223,7 +1531,9 @@ const PipelinePage: React.FC = () => {
                         connections.some(c => c.source === n.id && c.target === targetNode.id)
                     );
 
-                    const endpoints = componentHolderNode?.data.componentPayload?.endpoints;
+                    // Canvas state from this run may not have rendered yet, so use the result passed by the holder.
+                    const componentPayload = payload?.componentPayload ?? componentHolderNode?.data.componentPayload;
+                    const endpoints = componentPayload?.endpoints;
                     
                     if (!endpoints) {
                         throw new Error("No endpoints found. Please connect a COMPONENT HOLDER to this card and ensure it has run.");
@@ -1265,8 +1575,12 @@ const PipelinePage: React.FC = () => {
                     updateStatus(targetNode.id, 'running', statusMsg + '...');
 
                     // Actually retrueving the scnarios from the API
-                    const indexId = componentHolderNode?.data.componentPayload?.id;
-                    const authVecId = componentHolderNode?.data.componentPayload?.authvecid;
+                    const indexId = componentPayload?.id;
+                    const authVecId = componentPayload?.authvecid;
+
+                    if (!authVecId) {
+                        throw new Error("Authorization scenarios are unavailable: this component analysis has no supported authorization-policy vectors.");
+                    }
 
                     let scenarioJson = await generateScenarios(indexId, authVecId, { signal: options?.signal });
 
@@ -1294,6 +1608,7 @@ const PipelinePage: React.FC = () => {
 
                     await processNextNodes(targetNode.id, { ...payload, scenarioPayload }, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'TEST_GENERATE') {
                     // Find upstream prompt node
                     const promptNode = nodes.find(n => 
@@ -1307,17 +1622,33 @@ const PipelinePage: React.FC = () => {
                         throw new Error("No prompts available. Please generate prompts first.");
                     }
 
-                    const selectedLlm = targetNode.data.selectedLlm || 'gpt-4o-mini'; 
+                    const selectedLlm = targetNode.data.selectedLlm || 'gpt-5-mini'; 
                     updateStatus(targetNode.id, 'running', `Sending ${prompts.length} prompts to ${selectedLlm}...`);
 
-                    const data = await generateTestSuites(selectedLlm, prompts, { signal: options?.signal }); // Assumes { status: "success", tests: [...] }
-                    
-                    updateStatus(targetNode.id, 'completed', 'Test Suite Generated Successfully.', { 
-                        testSuitePayload: data 
-                    });
+                    const data = await generateTestSuites(selectedLlm, prompts, { signal: options?.signal });
+
+                    const generated = data?.generated ?? data?.tests?.length ?? 0;
+                    const failed = data?.failed ?? 0;
+
+                    if (generated === 0 && failed > 0) {
+                        // Halt: nothing usable downstream. Store the payload first so the
+                        // card can still show the aggregated error breakdown.
+                        updateStatus(targetNode.id, 'failed', undefined, { testSuitePayload: data });
+                        throw new Error(`All ${failed} test generations failed. ${data?.errors?.[0]?.error ?? 'Unknown error'}`);
+                    }
+
+                    updateStatus(
+                        targetNode.id,
+                        'completed',
+                        failed > 0
+                            ? `Generated ${generated} tests, ${failed} failed.`
+                            : 'Test Suite Generated Successfully.',
+                        { testSuitePayload: data }
+                    );
 
                     await processNextNodes(targetNode.id, { ...payload, testSuitePayload: data }, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'PROMPT_GENERATE') {
                     const scenarioNode = nodes.find(n => 
                         n.type === 'SCENARIO_GENERATE' && 
@@ -1341,6 +1672,7 @@ const PipelinePage: React.FC = () => {
 
                     await processNextNodes(targetNode.id, { ...payload, promptPayload: data }, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'VISUALIZATION') {
                     // 1. Look at the FRESH payload passed directly from the node that just triggered this
                     const incomingIr = (payload as any)?.irJson;
@@ -1406,53 +1738,54 @@ const PipelinePage: React.FC = () => {
                     // if(!irPayload.irJson) throw new Error("Invalid input for Visualization");
                     // updateStatus(targetNode.id, 'completed', 'Ready to Visualize.', { payload: irPayload });
                 }
+
                 else if (targetNode.type === 'AEGIS') {
-                    // Type Guard
                     const irPayload = payload as PipelinePayload;
-                    if (!irPayload.irJson) throw new Error("Invalid input: Expected IR JSON");
-
-                    updateStatus(targetNode.id, 'running', 'Analyzing in Background...');
-
-                    // Constructing payload for Neuro-Symbolic Engine
-                    // This is a temporary construct until AEGIS is really ready for multi-repo
+                    
+                    if (!irPayload.irJson?.id) 
+                        throw new Error('Aegis requires a saved IR identity. Save the source IR before analysis.');
+                    
+                    const sourceReport = securityReportFromPayload(payload);
+                    const javascript = Boolean(sourceReport) || sourceLanguages(payload).some(language => ['javascript', 'typescript'].includes(language));
+                    
+                    if (javascript && !['partial', 'complete'].includes(sourceReport?.status))
+                        throw new Error('This saved IR has no source-bound Express security evidence. Regenerate it with the JavaScript source-security extractor.');
+                    
+                    updateStatus(targetNode.id, 'running', 'Analyzing saved source evidence...');
+                   
                     const enginePayload = {
-                        branch: irPayload.metadata[0]?.branch,
-                        repoUrl: irPayload.metadata[0]?.repoUrl,
-                        ir_id: irPayload.irJson['id']
+                        branch: irPayload.metadata?.[0]?.branch,
+                        repoUrl: irPayload.metadata?.[0]?.repoUrl,
+                        ir_id: irPayload.irJson.id
                     };
 
-                    // Call the Python/Engine API
-                    analyzeAegis(enginePayload, { signal: options?.signal })
-                    .then(async (response) => {
-                        if (options?.killSwitch?.current) return;
+                    const response = await analyzeAegis(enginePayload, { signal: options?.signal });
+                    if (options?.killSwitch?.current) return;
 
-                        if (!response.ok) {
-                            throw new Error(`Engine Status: ${response.status}`);
-                        }
-                        
-                        // UI State Update
-                        updateStatus(targetNode.id, 'completed', 'Analysis Complete. Click to View.', { payload: irPayload });
-
-                        // Triggering the custom notification
-                        setNotification({
-                            type: 'success',
-                            message: 'Aegis Analysis Complete!',
-                            duration: 5000
-                        });
-
-                        // Triggering Browser Notification
-                        if (document.hidden && Notification.permission === 'granted') {
-                            new Notification('Aegis Analysis Complete', {
-                                body: 'You can now view the results!',
-                                icon: '/health.ico' 
-                            });
-                        }
-                    })
-                    .catch((error) => {
-                        console.error('Aegis background analysis failed:', error);
-                        updateStatus(targetNode.id, 'error', `Analysis Failed: ${error.message}`);
-                    });
+                    if (response?.ir_id !== undefined && String(response.ir_id) !== String(enginePayload.ir_id))
+                        throw new Error('Aegis returned evidence for a different saved IR identity.');
+                    
+                    if (response.status === 'unsupported')
+                        throw new Error(response.reason || 'Security analysis is unsupported for this input.');
+                    
+                    if (javascript && (response.analysis !== 'javascript-express-static-security' || !['partial', 'complete'].includes(response.status)))
+                        throw new Error('Aegis did not return the expected JavaScript source-security evidence.');
+                    
+                    if (!['success', 'partial', 'complete'].includes(response.status) && !response.ok)
+                        throw new Error(`Engine Status: ${response.status || 'unknown'}`);
+                    
+                    const expressReport = response.analysis === 'javascript-express-static-security' ? response : undefined;
+                    const next = { ...irPayload, ...(expressReport ? { javascriptReport: sourceReport, securityReport: expressReport } : { aegisResult: response }) };
+                    
+                    updateStatus(targetNode.id, 'completed', expressReport
+                        ? `Express source-security analysis: ${response.status}.`
+                        : 'Analysis complete. Click to view.', { payload: next, securityReport: expressReport });
+                    
+                    setNotification({ type: 'success', message: 'Aegis analysis complete.', duration: 5000 });
+                    
+                    await processNextNodes(targetNode.id, next, updateStatus, options);
                 }
+
                 else if (targetNode.type === 'FORMAL_VIZ') {
                     // Use the deadlock fix to safely get state
                     setTimeout(() => {
@@ -1513,6 +1846,7 @@ const PipelinePage: React.FC = () => {
                         });
                     }, 50);
                 }
+
                 else if (targetNode.type === 'VERIFICATION_COMPARISON') {
                     setTimeout(async () => {
                         if (options?.killSwitch?.current) return;
@@ -1532,6 +1866,11 @@ const PipelinePage: React.FC = () => {
 
                         if (verifyNode.status !== 'completed' || scenarioNode.status !== 'completed') {
                             updateStatus(targetNode.id, 'running', 'Awaiting upstream completion...');
+                            return;
+                        }
+
+                        if (!['SAT', 'UNSAT'].includes(verifyNode.data.verificationResult?.status || '')) {
+                            updateStatus(targetNode.id, 'failed', 'Comparison unavailable: authorization policy verification is unsupported or unknown.', { comparisonResult: undefined });
                             return;
                         }
 
@@ -1568,6 +1907,7 @@ const PipelinePage: React.FC = () => {
                         }
                     }, 50);
                 }
+
                 else if (targetNode.type === 'CHANGE_IMPACT') {
                     setTimeout(async () => {
                         if (options?.killSwitch?.current) return;
@@ -1577,7 +1917,7 @@ const PipelinePage: React.FC = () => {
                         const baseNode = liveNodes.find(n => (n.type === 'MULTI_REPO' || n.type === 'IR_HOLDER') 
                             && connections.some(c => c.source === n.id && c.target === targetNode.id));
                         
-                            const targetInputNode = liveNodes.find(n => n.type === 'SYSTEM_INPUT' 
+                        const targetInputNode = liveNodes.find(n => n.type === 'SYSTEM_INPUT' 
                             && connections.some(c => c.source === n.id && c.target === targetNode.id));
 
                         if (!baseNode || !targetInputNode) {
@@ -1609,11 +1949,11 @@ const PipelinePage: React.FC = () => {
                                 systemName: systemName,
                                 systemRepositories: baseMeta.map((m: any) => ({
                                     repoBranchPair: { repositoryURL: m.repoUrl, branchName: m.branch },
-                                    commitID: m.commitId
+                                    commitID: m.commitId, language: m.language || 'java', componentKind: m.componentKind
                                 })),
                                 comparingRepositories: targetMeta.map((m: any) => ({
                                     repoBranchPair: { repositoryURL: m.repoUrl, branchName: m.branch },
-                                    commitID: m.commitId
+                                    commitID: m.commitId, language: m.language || 'java', componentKind: m.componentKind
                                 }))
                             };
 
@@ -1632,6 +1972,7 @@ const PipelinePage: React.FC = () => {
 
                             updateStatus(targetNode.id, 'completed', 'Impact Analysis Complete.', {
                                 changeImpactPayload: result,
+                                ...(result.analysis === 'javascript-system-change' ? { javascriptAnalysis: result } : {}),
                                 targetedServices: Array.from(affectedSet) 
                             });
                             
@@ -1644,6 +1985,7 @@ const PipelinePage: React.FC = () => {
                         }
                     }, 50);
                 }
+                
                 else if (targetNode.type === 'SECURITY_REGRESSION') {
                     setTimeout(async () => {
                         if (options?.killSwitch?.current) return;
@@ -1665,6 +2007,11 @@ const PipelinePage: React.FC = () => {
                         // If still missing after the flush, one is genuinely still running
                         if (!baseResult || !prResult) {
                             updateStatus(targetNode.id, 'running', 'Awaiting both Verifications to finish...');
+                            return;
+                        }
+
+                        if (![baseResult.status, prResult.status].every(status => status === 'SAT' || status === 'UNSAT')) {
+                            updateStatus(targetNode.id, 'failed', 'Security drift is unavailable: both revisions require supported authorization verification.', { regressionPayload: undefined });
                             return;
                         }
 
@@ -1718,6 +2065,8 @@ const PipelinePage: React.FC = () => {
 
     // --- Renderers ---
     const renderCardContent = (node: NodeData) => {
+        if (node.data.javascriptAnalysis) 
+            return <JavaScriptAnalysisCard node={node} updateNodeData={updateNodeData} />;
         switch (node.type) {
             case 'SYSTEM_INPUT': return <SystemInputCard node={node} updateNodeData={updateNodeData} />;
             case 'MULTI_REPO': return <IRGenerationCard node={node} />;
@@ -1776,7 +2125,7 @@ const PipelinePage: React.FC = () => {
             />
 
             {runTour && <PipelineTour run={runTour} onFinish={handleTourFinish} />}
-            
+
             {/* Header */}
             <PipelineHeader 
                 isLinking={isLinking}
@@ -1793,7 +2142,8 @@ const PipelinePage: React.FC = () => {
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 canUndo={historyIndex > 0}
-                canRedo={historyIndex < history.length - 1}      
+                canRedo={historyIndex < history.length - 1}
+                onExportClick={() => setIsExportModalOpen(true)}      
             />
             
             <div className="flex flex-1 overflow-hidden">
@@ -1849,7 +2199,44 @@ const PipelinePage: React.FC = () => {
                     onClose={() => setIsTemplateLibraryOpen(false)}
                     onSelectTemplate={applyTemplate}
                 />
+
+                {/* Demo Warning Modal */}
+                <DemoWarningModal 
+                    isOpen={showDemoWarning} 
+                    onClose={handleWarningClose} 
+                />
             </div>
+
+            <SummaryPrompt 
+                isOpen={showSummaryPrompt} 
+                onDismiss={() => setShowSummaryPrompt(false)} 
+                onAccept={handleAcceptSummary} 
+            />
+            
+            <SummaryModal 
+                isOpen={showSummaryModal} 
+                onClose={() => setShowSummaryModal(false)} 
+                isSummarizing={isSummarizing} 
+                summarySteps={summarySteps} 
+            />
+
+            <ChatbotPanel
+                activeContext={chatbotContext}
+                workflowQuestionSuggestions={workflowQuestionSuggestions}
+                onApplyPipelineSuggestion={applyPipelineSuggestion}
+                canvasIsEmpty={nodes.length === 0}
+                isPipelineRunning={isRunning}
+                onOpenTemplateLibrary={() => setIsTemplateLibraryOpen(true)}
+            />
+
+            <ExportModal 
+                isOpen={isExportModalOpen}
+                onClose={() => setIsExportModalOpen(false)}
+                sessionId={sessionId}
+                sessionName={sessionName}
+                hasUnsavedChanges={hasUnsavedChanges}
+                onSaveRequested={() => handleSaveSession(sessionName)}
+            />
         </div>
     );
 };

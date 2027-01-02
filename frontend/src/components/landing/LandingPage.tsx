@@ -4,7 +4,6 @@ import RepositoryForm from './RepositoryForm';
 import { useNavigate, useLocation } from 'react-router-dom';
 import VerificationCard from './VerificationCard'; 
 import { showError } from '../../utils/notifications';
-import { AEGIS_API, aegisDashboardURL } from '../../utils/axiosSetup';
 
 interface Props {
     onIRLoaded: (irData: any) => void;
@@ -64,11 +63,16 @@ const LandingPage: React.FC<Props> = ({ onIRLoaded }) => {
                 ir: irJson
             };
 
-            try {
-                await AEGIS_API.post('/analyze', payload);
-                window.location.href = `${aegisDashboardURL()}/visualize?commitID=${encodeURIComponent(irJson.commitID)}`;
-            } catch (err: any) {
-                throw new Error(`Engine returned status ${err.response?.status ?? 'unknown'}`);
+            const response = await fetch('http://localhost:8900/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            if (response.ok) {
+                window.location.href = `http://localhost:5600/visualize?commitID=${encodeURIComponent(irJson.commitID)}`;
+            } else {
+                throw new Error(`Engine returned status ${response.status}`);
             }
 
         } catch (error: any) {
@@ -306,14 +310,14 @@ const LandingPage: React.FC<Props> = ({ onIRLoaded }) => {
                                 </div>
                                 <h3 className="text-2xl font-semibold text-indigo-400 mb-2">Create Your Pipeline</h3>
                                 <p className="text-slate-400 mb-8">
-                                    Create your own microservice system analysis pipeline using our tools.
+                                    Create your own microservice system analysis pipeline using our toolkit.
                                 </p>
                                 
                                 <button 
                                     onClick={() => navigate('/pipeline')}
                                     className="px-8 py-4 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white font-bold rounded-2xl shadow-lg shadow-indigo-900/30 transform hover:scale-[1.02] transition-all flex items-center gap-2 mx-auto"
                                 >
-                                    <span>Launch Pipeline Dashboard</span>
+                                    <span>Launch Pipeline Wizard</span>
                                     <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                                         <path fillRule="evenodd" d="M10.293 3.293a1 1 0 011.414 0l6 6a1 1 0 010 1.414l-6 6a1 1 0 01-1.414-1.414L14.586 11H3a1 1 0 110-2h11.586l-4.293-4.293a1 1 0 010-1.414z" clipRule="evenodd" />
                                     </svg>

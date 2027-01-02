@@ -21,7 +21,7 @@ import re
 app = FastAPI(title="Repo Resolution Proxy")
 
 origins = [
-    "http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com"
+    "http://localhost:3000"
 ]
 
 app.add_middleware(
@@ -102,6 +102,10 @@ async def get_encrypted_github_token():
 async def check_github_token_status():
     token = await config_db_service.get_token()
     return {"hasToken": token is not None}
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "repo-manager", "description": "Repo Manager is running."}
 
 # if __name__ == "__main__":
 #     import uvicorn

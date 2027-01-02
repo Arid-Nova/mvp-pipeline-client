@@ -1,17 +1,37 @@
 import axios, { 
     VERIFY_API, COMPONENT_API, VECTOR_API, 
     ANALYSIS_API, TEST_API, AEGIS_API, REPO_API, 
-    USER_API, EXECUTOR_API
+    USER_API, EXECUTOR_API, CHATBOT_API,
+    SLMBACKEND_API
 } from '../utils/axiosSetup';
+import { env } from '../config';
 import { showError } from '../utils/notifications';
 import {
     RepositoryInput, VerificationInput, VerificationResponse,
     OrgImportResponse, SessionPageResponse, ChangeImpactInsight,
     RepoMetadata, CommitPageResponse,
-    UserFeedback,
+    ChatbotQueryRequest, ChatbotResponse, ChatbotHealthResponse,
+    ChatbotContextRefreshRequest, ChatbotContextRefreshResponse,
+    UserFeedback, PipelineIntentRequest, PipelineIntentsCallResult,
 } from './types';
-import { PromptItem } from '../components/pipeline/models';
+import { PromptItem, NodeData, Connection } from '../components/pipeline/models';
 import { decompressPayload, decompressGzipResponse } from '../utils/decompress';
+import { compressData } from '../utils/compress'
+
+export const postJavaScriptStage = async (service: string, path: string, body: any, signal?: AbortSignal) => {
+    const clients: Record<string, typeof VERIFY_API> = { 
+        VERIFY: VERIFY_API, 
+        VECTOR: VECTOR_API, 
+        ANALYSIS: ANALYSIS_API, 
+        TEST: TEST_API, 
+        EXECUTOR: EXECUTOR_API 
+    };
+
+    if (!clients[service]) 
+        throw new Error('Unsupported JavaScript pipeline stage.');
+    
+    return (await clients[service].post(path, body, { signal })).data;
+};
 
 // IR generation and retrieval functions
 export const fetchIRFromRepo = async (input: RepositoryInput, options?: { signal?: AbortSignal }) => {
@@ -63,10 +83,10 @@ export const checkHistoricalIRs = async (systemName: string, options?: { signal?
     }
 };
 
-export const fetchHistoricalIRs = async (systemName: string, options?: { signal?: AbortSignal }): Promise<any[]> => {
+export const fetchHistoricalIRs = async (systemName: string, options?: { signal?: AbortSignal; limit?: number }): Promise<any[]> => {
     try {
         const response = await axios.get('/ir', { 
-            params: { systemName },
+            params: { systemName, limit: options?.limit },
             responseType: 'blob',
             signal: options?.signal
         });
@@ -76,8 +96,85 @@ export const fetchHistoricalIRs = async (systemName: string, options?: { signal?
             console.log("Historical IR fetch canceled by user.");
             throw new Error("AbortError");
         }
-        console.error("Failed to fetch historical IRs:", error);
-        showError("Failed to load historical timeline data.");
+        // console.error("Failed to fetch historical IRs:", error);
+        showError("Failed to load historical data.");
+        throw error;
+    }
+};
+
+export const fetchIRVersions = async (systemName: string, options?: { signal?: AbortSignal }): Promise<any[]> => {
+    try {
+        const response = await axios.get(`/ir/versions`, { 
+            params: { systemName }, 
+            signal: options?.signal
+        });
+        return response.data;
+    } catch (error: any) {
+        if (axios.isCancel(error)) {
+            console.log("Historical IR fetch canceled by user.");
+            throw new Error("AbortError");
+        }
+        // console.error("Failed to fetch versions", error);
+        showError("Failed to load historical data.");
+        throw error;
+    }
+};
+
+export const fetchSpecificIRs = async (selectedIds: string[], options?: { signal?: AbortSignal }): Promise<any[]> => {
+    try {
+        const response = await axios.post(`/ir/versions`, selectedIds, {
+            responseType: 'blob',
+            signal: options?.signal
+        });
+        
+        return await decompressGzipResponse(response.data);
+    } catch (error: any) {
+        if (axios.isCancel(error)) {
+            console.log("Specific IR fetch canceled by user.");
+            throw new Error("AbortError");
+        }
+        console.error("Failed to fetch specific IRs:", error);
+        showError("Failed to load selected snapshots.");
+        throw error;
+    }
+};
+
+export const deleteIR = async (ir_id: string, options?: { signal?: AbortSignal }): Promise<void> => {
+    try {
+        await axios.delete(`/ir/${ir_id}`, {
+            signal: options?.signal
+        });
+    } catch (error: any) {
+        if (axios.isCancel(error)) {
+            console.log("Delete IR canceled by user.");
+            throw new Error("AbortError");
+        }
+        
+        showError("Failed to delete the selected snapshot.");
+        throw error;
+    }
+};
+
+export const getSystemVersionMetadata = async (systemName: string) => {
+    try {
+        const response = await axios.get('/ir/versions/metadata', { 
+            params: { systemName } 
+        });
+        return response.data;
+    } catch {
+        showError("Failed to fetch version suggestions.");
+        return null;
+    }
+};
+
+export const updateIRVersion = async (id: string, version: string, description?: string) => {
+    try {
+        const response = await axios.put('/ir/versions/metadata', { version, description }, { 
+            params: { id } 
+        });
+        return response.data;
+    } catch (error) {
+        showError("Failed to save the version.");
         throw error;
     }
 };
@@ -423,7 +520,7 @@ export const saveGitHubToken = async (token: string, options?: { signal?: AbortS
         const response = await REPO_API.post('/settings/github-token', { github_token: token }, {
             signal: options?.signal,
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             } 
         });
         return response.data;
@@ -444,7 +541,7 @@ export const deleteGitHubToken = async (options?: { signal?: AbortSignal }) => {
         const response = await REPO_API.delete('/settings/github-token', {
             signal: options?.signal,
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             } 
         });
         return response.data;
@@ -465,7 +562,7 @@ export const checkGitHubTokenStatus = async (options?: { signal?: AbortSignal })
         const response = await REPO_API.get('/settings/github-token/status', {
             signal: options?.signal,
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             } 
         });
         return response.data.hasToken;
@@ -477,6 +574,80 @@ export const checkGitHubTokenStatus = async (options?: { signal?: AbortSignal })
 
         console.error("Failed to check token status", error);
         return false; 
+    }
+};
+
+const normalizeChatbotError = (error: any): string => {
+    const backendMessage =
+        (typeof error?.response?.data?.message === "string" && error.response.data.message.trim())
+            ? error.response.data.message.trim()
+            : (typeof error?.response?.data === "string" && error.response.data.trim())
+                ? error.response.data.trim()
+                : "";
+
+    if (error?.response?.status === 503) {
+        return backendMessage || "Chatbot is currently unavailable. Please ensure the local model is running.";
+    }
+    if (error?.response?.status === 400) {
+        return backendMessage || "Invalid chatbot request. Please check your question and context.";
+    }
+    if (!error?.response) {
+        return "Network error while contacting chatbot backend.";
+    }
+    return backendMessage || "Chatbot request failed.";
+};
+
+export const getChatbotHealth = async (): Promise<ChatbotHealthResponse> => {
+    try {
+        const response = await CHATBOT_API.get('/chatbot/health');
+        return response.data;
+    } catch (error: any) {
+        const msg = normalizeChatbotError(error);
+        showError(msg);
+        throw new Error(msg);
+    }
+};
+
+export const sendChatbotQuery = async (request: ChatbotQueryRequest): Promise<ChatbotResponse> => {
+    try {
+        const response = await CHATBOT_API.post('/chatbot/query', request);
+        return response.data;
+    } catch (error: any) {
+        const msg = normalizeChatbotError(error);
+        showError(msg);
+        throw new Error(msg);
+    }
+};
+
+export const refreshChatbotContext = async (request: ChatbotContextRefreshRequest): Promise<ChatbotContextRefreshResponse> => {
+    try {
+        const response = await CHATBOT_API.post('/chatbot/context/refresh', request);
+        return response.data;
+    } catch (error: any) {
+        const msg = normalizeChatbotError(error);
+        showError(msg);
+        throw new Error(msg);
+    }
+};
+
+export const requestPipelineIntents = async (
+    request: PipelineIntentRequest,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<PipelineIntentsCallResult> => {
+    try {
+        const response = await CHATBOT_API.post('/chatbot/pipeline/intents', request, {
+            signal: options?.signal,
+            timeout: options?.timeoutMs,
+        });
+        return { kind: 'response', status: response.status, data: response.data };
+    } catch (error: any) {
+        if (axios.isCancel(error) || options?.signal?.aborted) return { kind: 'cancelled' };
+        if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') return { kind: 'timeout' };
+        const status = error?.response?.status;
+        if (status === 503) return { kind: 'model_unavailable', status: 503, data: error.response.data };
+        if (status === 400) return { kind: 'request_invalid', status: 400 };
+        if (typeof status === 'number') return { kind: 'http_error', status };
+        return { kind: 'network_error' };
     }
 };
 
@@ -505,7 +676,6 @@ export const generateChangeImpactInsights = async (payload: ChangeImpactInsight,
         throw new Error(error.response?.data?.detail || "API error generating impact insights");
     }
 };
-
 // Test Executor Proxy Service 
 export const executeTest = async (language: string, payload: { command?: string; code?: string }) => {
     try {
@@ -525,7 +695,7 @@ export const recordUserFeedback = async (payload: UserFeedback) => {
     try {
         const response = await USER_API.post('/users/feedback', payload, {
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             }
         });
         return response.data;
@@ -542,7 +712,7 @@ export const startUserSession = async (browserInfo: string, resolution: string) 
             screen_resolution: resolution
         }, {
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             }
         });
         return response.data.session_id;
@@ -556,7 +726,7 @@ export const checkEndedSessionsExists = async (): Promise<boolean> => {
     try {
         const response = await USER_API.get('/users/sessions', {
             headers: {
-                'X-Internal-Service-Auth': process.env.REACT_APP_INTERNAL_SERVICE_KEY
+                'X-Internal-Service-Auth': env.INTERNAL_SERVICE_KEY
             }
         });
         return response.data.has_ended_sessions;
@@ -569,7 +739,7 @@ export const checkEndedSessionsExists = async (): Promise<boolean> => {
 export const endUserSession = (sessionId: string) => {
     // Need to use raw fetch with `keepalive: true` here because
     // axios get cancelled by the browser when a tab closes.
-    const baseUrl = process.env.REACT_APP_USER_SERVICE_URL || 'http://localhost:8100';
+    const baseUrl = env.USER_SERVICE_URL || 'http://localhost:8100';
     const url = `${baseUrl}/users/session/${sessionId}/end`;
 
     // Trying to send the request using sendBeacon, so we skip the pre-flight request.
@@ -585,3 +755,28 @@ export const endUserSession = (sessionId: string) => {
         keepalive: true
     }).catch(console.error);
 }
+
+// Chain-of-Thought Summarizer
+export const summarizePipelineResults = async (nodes: NodeData[], connections: Connection[]) => {
+    try {
+        const rawPayload = {
+            nodes: nodes,
+            connections: connections
+        };
+
+        const compressedBlob = await compressData(rawPayload);
+        const arrayBuffer = await compressedBlob.arrayBuffer();
+
+        const response = await SLMBACKEND_API.post('/summaries', arrayBuffer, {
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Encoding': 'gzip' 
+            }
+        });
+
+        return response.data;
+    } catch (error) {
+        console.error("Failed to summarize pipeline results:", error);
+        throw error;
+    }
+};

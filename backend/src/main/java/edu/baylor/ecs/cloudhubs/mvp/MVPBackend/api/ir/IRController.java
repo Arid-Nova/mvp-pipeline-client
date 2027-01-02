@@ -5,6 +5,10 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.Map;
+
 import org.springframework.beans.factory.annotation.Autowired;
 
 import edu.university.ecs.lab.delta.models.SystemChange;
@@ -23,10 +27,6 @@ public class IRController {
     protected final DeltaService deltaService;
 
     @PostMapping("/create")
-    @CrossOrigin(origins = {
-        "http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com", "http://localhost:8080",
-        "http://localhost:8900", "http://localhost:9000"
-    }, maxAge = 3600, allowedHeaders = "*")
     public ResponseEntity<?> createIR(@RequestBody IRRequestModel irRequestModel) {
         byte[] responseModel;
         try {
@@ -47,7 +47,6 @@ public class IRController {
     }
 
     @GetMapping
-    @CrossOrigin(origins = {"http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com", "http://localhost:8080"}, maxAge = 3600, allowedHeaders = "*")
     public ResponseEntity<?> getIRs(@ModelAttribute IRByNameRequest irRequestModel) {
         byte[] responseModel;
         try {
@@ -67,8 +66,21 @@ public class IRController {
                 .body(responseModel);
     }
 
+    @DeleteMapping("/{id}")
+    public ResponseEntity<?> deleteIR(@PathVariable("id") String id) {
+        try {
+            irService.deleteIRById(id);
+            return ResponseEntity.ok().body("Successfully deleted IR snapshot.");
+        } catch (IllegalArgumentException e) {
+            e.printStackTrace();
+            return Errors.Response400BadRequest(e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Errors.Response500InternalServerError(e.getCause(), e.getMessage());
+        }
+    }
+
     @GetMapping("/meta")
-    @CrossOrigin(origins = {"http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com", "http://localhost:8080"}, maxAge = 3600, allowedHeaders = "*")
     public ResponseEntity<?> getIRsMeta(@ModelAttribute IRByNameRequest irRequestModel) {
         String responseModel;
         try {
@@ -86,8 +98,71 @@ public class IRController {
         return ResponseEntity.ok(responseModel);
     }
 
+    @GetMapping("/versions")
+    public ResponseEntity<?> getAvailableVersions(@RequestParam("systemName") String systemName) {
+        try {
+            return ResponseEntity.ok(irService.getAvailableVersions(systemName));
+        } catch (IllegalArgumentException e) {
+            e.printStackTrace();
+            return Errors.Response400BadRequest(e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Errors.Response500InternalServerError(e.getCause(), e.getMessage());
+        }
+    }
+
+    @PostMapping("/versions")
+    public ResponseEntity<?> fetchSpecificIRs(@RequestBody List<String> ids) {
+        byte[] responseModel;
+        try {
+            responseModel = irService.getSpecificIRs(ids);
+        } catch (IllegalArgumentException e) {
+            e.printStackTrace();
+            return Errors.Response400BadRequest(e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Errors.Response500InternalServerError(e.getCause(), e.getMessage());
+        }
+        
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_TYPE, "application/gzip")
+                .body(responseModel);
+    }
+
+    @GetMapping("/versions/metadata")
+    public ResponseEntity<?> getVersionMetadata(@RequestParam("systemName") String systemName) {
+        try {
+            Map<String, Object> response = irService.getSuggestedVersions(systemName);
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Errors.Response500InternalServerError(e.getCause(), e.getMessage());
+        }
+    }
+
+    @PutMapping("/versions/metadata")
+    public ResponseEntity<?> updateVersion(
+            @RequestParam("id") String id, 
+            @RequestBody Map<String, String> requestBody) {
+        try {
+            String version = requestBody.get("version");
+            String description = requestBody.get("description");
+            if (version == null || version.trim().isEmpty()) {
+                return Errors.Response400BadRequest("Version string is required.");
+            }
+            
+            irService.updateIRVersion(id, version, description);
+            return ResponseEntity.ok(Map.of("message", "Version updated successfully", "version", version));
+            
+        } catch (IllegalArgumentException e) {
+            return Errors.Response400BadRequest(e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Errors.Response500InternalServerError(e.getCause(), e.getMessage());
+        }
+    }
+
     @PostMapping("/delta")
-    @CrossOrigin(origins = {"http://localhost:3000", "https://aridnova-demo.eastus.cloudapp.azure.com", "http://localhost:8080"}, maxAge = 3600, allowedHeaders = "*")
     public ResponseEntity<?> retreiveDelta(@RequestBody DeltaRequestModel requestModel) {
         byte[] responseModel;
         try {
